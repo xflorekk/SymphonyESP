@@ -132,6 +132,36 @@ typedef struct {
 abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out);
 
 /**
+ * @brief Reinicjalizacja bufora, zmiana parametrów.
+ *
+ * @param[in] b Uchwyt. Nie może być NULL.
+ * @param[in] cfg Nowa konfiguracja. Nie może być NULL.
+ *                Analogicznie jak w create:
+ *                 - cfg->frame_size musi być > 0
+ *                 - cfg->capacity_bytes musi być >= 2 * frame_size
+ *
+ * @return
+ *        - ABUF_OK              - nowe parametry ustawione
+ *        - ABUF_ERR_INVALID_ARG - złe argumenty
+ *        - ABUF_ERR_TOO_SMALL   - nowa pojemność < 2 * frame_size
+ *        - ABUF_ERR_NO_MEM      - nowa pojemność (po paddingu) przekracza
+ *                                 fizyczny rozmiar zaalokowany w create()
+ *        - ABUF_ERR_FAIL        - ktoś czeka w wait_data/wait_space
+ *
+ * @pre
+ *        - Brak otwartego okna acquire (write_acquire bez commit, read_acquire
+ *          bez release)
+ *        - Brak dostępu współbieżnego z innego taska w trakcie tego wykonania
+ *
+ * @post
+ *        - fill == 0, indeksy write_frame i read_frame wyzerowane
+ *        - frame_size i capacity_frames zaktualizowane
+ *        - liczniki diagnostyczne wyzerowane
+ *        - wskaźnik b->data pozostaje NIEZMIENIONY (zero alokacji)
+ */
+abuf_err_t abuf_reinit(abuf_t b, const abuf_cfg_t *cfg);
+
+/**
  * @brief Niszczy bufor, zwalnia pamięć.
  *
  * @param[in] b Uchwyt. Nie może być NULL.

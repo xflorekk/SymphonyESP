@@ -25,6 +25,7 @@
 
 struct abuf_s {
   uint8_t *data;
+  size_t allocated_bytes;   /* ile faktycznie zaalokowano*/
   uint32_t capacity_frames; /* fizyczna liczba ramek (z zawsze pustą) */
   uint32_t frame_size;      /* bajty na ramkę, stałe przez życie bufora */
   bool data_in_psram;       /* czy dane wymagają cache sync */
@@ -134,6 +135,7 @@ abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
   if (!b)
     return ABUF_ERR_NO_MEM;
 
+  b->allocated_bytes = padded_size;
   b->capacity_frames = capacity_frames;
   b->frame_size = cfg->frame_size;
 
@@ -176,6 +178,50 @@ abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
   atomic_init(&b->writer_task, (uintptr_t)0);
 
   *out = b;
+  return ABUF_OK;
+}
+
+abuf_err_t abuf_reinit(abuf_t b, const abuf_cfg_t *cfg) {
+  if (!b || !cfg)
+    return ABUF_ERR_INVALID_ARG;
+  if (cfg->frame_size == 0)
+    return ABUF_ERR_INVALID_ARG;
+  if (cfg->capacity_bytes < 2 * cfg->frame_size)
+    return ABUF_ERR_TOO_SMALL;
+
+  // Sprawdź, czy nikt nie czeka (zgodnie z @pre, ale dla bezpieczeństwa)
+  if (atomic_load_explicit(&b->reader_task, memory_order_acquire) != 0 ||
+      atomic_load_explicit(&b->writer_task, memory_order_acquire) != 0) {
+    return ABUF_ERR_FAIL;
+  }
+
+  uint32_t new_capacity_frames = cfg->capacity_bytes / cfg->frame_size;
+  size_t data_size = (size_t)new_capacity_frames * cfg->frame_size;
+  size_t padded_size =
+      (data_size + ABUF_CACHE_LINE - 1) & ~((size_t)ABUF_CACHE_LINE - 1);
+
+  // KLUCZOWE: Nie alokujemy! Sprawdzamy, czy zmieści się w starym buforze.
+  if (padded_size > b->allocated_bytes) {
+    ABUF_LOGE("reinit: request %u B > allocated %u B", (unsigned)padded_size,
+              (unsigned)b->allocated_bytes);
+    return ABUF_ERR_NO_MEM;
+  }
+
+  // Aplikujemy nowe parametry
+  b->capacity_frames = new_capacity_frames;
+  b->frame_size = cfg->frame_size;
+
+  // Zerujemy indeksy, bo zmienił się format (stare dane są bezużyteczne)
+  atomic_store_explicit(&b->write_frame, 0, memory_order_release);
+  atomic_store_explicit(&b->read_frame, 0, memory_order_release);
+
+  // Zerujemy diagnostykę (bo to nowy utwór/format)
+  b->fr_written = 0;
+  b->fr_read = 0;
+  b->fr_hwm = 0;
+  b->fr_overrun = 0;
+  b->fr_underrun = 0;
+
   return ABUF_OK;
 }
 
