@@ -3,28 +3,36 @@
 #include "adec.h"
 #include "ai2s.h"
 
-// #include <driver/gpio.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 // Symbole wygenerowane przez EMBED_FILES
-extern const uint8_t test5s_mp3_start[] asm("_binary_test5s_mp3_start");
-extern const uint8_t test5s_mp3_end[] asm("_binary_test5s_mp3_end");
+extern const uint8_t test5s_flac_start[] asm("_binary_test5s_flac_start");
+extern const uint8_t test5s_flac_end[] asm("_binary_test5s_flac_end");
 
 static const char *TAG = "tests";
 
-// Dostosuj piny do swojej płytki (I2S TX DMA działa nawet bez podłączonego
-// DAC-a)
+// Piny I2S
 #define TEST_I2S_PORT I2S_NUM_0
-#define TEST_I2S_BCLK_GPIO GPIO_NUM_4
-#define TEST_I2S_WS_GPIO GPIO_NUM_5
-#define TEST_I2S_DOUT_GPIO GPIO_NUM_6
+#define TEST_I2S_MCLK_GPIO 4
+#define TEST_I2S_BCLK_GPIO 5
+#define TEST_I2S_WS_GPIO 6
+#define TEST_I2S_DOUT_GPIO 7
+#define TEST_I2S_DIN_GPIO -1
+
+// Rozmiary okien zero-copy dla FLAC 24-bit/48 kHz (max_frame ~ 23.8 KB, PCM =
+// 36864 B)
+#define MAX_CMP_READ_BYTES 32768
+#define CMP_BUF_CAPACITY_BYTES (1024 * 1024)
+#define MAX_PCM_FRAME_BYTES 36864
+// 294912 B = 8 * 36864 B = 9 * 32768 B (idealne wyrównanie do końca
+// pierścienia)
+#define PCM_BUF_CAPACITY_BYTES 294912
 
 #define TEST_CHECK(cond, msg)                                                  \
   do {                                                                         \
@@ -44,7 +52,6 @@ static bool test_abuf_unit(void) {
   abuf_cfg_t bad_cfg = {
       .mem = ABUF_MEM_INTERNAL, .capacity_bytes = 4, .frame_size = 4};
 
-  // Walidacja argumentów i minimalnego rozmiaru (wymagane min. 2 ramki)
   TEST_CHECK(abuf_create(NULL, &b) == ABUF_ERR_INVALID_ARG, "create(NULL, &b)");
   TEST_CHECK(abuf_create(&bad_cfg, NULL) == ABUF_ERR_INVALID_ARG,
              "create(cfg, NULL)");
@@ -52,7 +59,6 @@ static bool test_abuf_unit(void) {
              "capacity < 2*frame_size");
   TEST_CHECK(b == NULL, "out == NULL po bledzie");
 
-  // Utworzenie bufora 16 bajtów (4 ramki po 4B -> użyteczne 3 ramki = 12B)
   abuf_cfg_t cfg = {
       .mem = ABUF_MEM_INTERNAL, .capacity_bytes = 16, .frame_size = 4};
   TEST_CHECK(abuf_create(&cfg, &b) == ABUF_OK && b != NULL, "abuf_create OK");
@@ -69,27 +75,23 @@ static bool test_abuf_unit(void) {
   TEST_CHECK(space == 12, "uzyteczne miejsce == cap - frame_size");
   TEST_CHECK(fsize == 4, "frame_size == 4");
 
-  // Zapis i odczyt z zawinięciem wskaźników (wrap-around)
   const uint32_t tx_data[5] = {0x11111111, 0x22222222, 0x33333333, 0x44444444,
                                0x55555555};
   uint32_t rx_data[5] = {0};
   size_t written = 0, read = 0;
 
-  // Wpisujemy 3 ramki (12B - do pełna), odczytujemy 2 ramki (8B)
   TEST_CHECK(abuf_write(b, tx_data, 12, &written) == ABUF_OK && written == 12,
              "write 12B");
   TEST_CHECK(abuf_read(b, rx_data, 8, &read) == ABUF_OK && read == 8,
              "read 8B");
 
-  // Wpisujemy kolejne 2 ramki (8B) -> wymusza zawinięcie przez koniec tablicy
   TEST_CHECK(abuf_write(b, &tx_data[3], 8, &written) == ABUF_OK && written == 8,
              "wrap write 8B");
   TEST_CHECK(abuf_read(b, &rx_data[2], 12, &read) == ABUF_OK && read == 12,
              "wrap read 12B");
   TEST_CHECK(memcmp(tx_data, rx_data, sizeof(tx_data)) == 0,
-             "integralność danych po wrap-around");
+             "integralnosc danych po wrap-around");
 
-  // Test flush i diagnostyki
   TEST_CHECK(abuf_write(b, tx_data, 8, &written) == ABUF_OK,
              "write przed flush");
   TEST_CHECK(abuf_flush(b) == ABUF_OK, "abuf_flush");
@@ -102,14 +104,12 @@ static bool test_abuf_unit(void) {
              "liczniki diagnostyczne");
   TEST_CHECK(abuf_reset_diag(b) == ABUF_OK, "abuf_reset_diag");
 
-  // Reinit (zmiana frame_size na 2B bez realokacji)
   abuf_cfg_t re_cfg = {
       .mem = ABUF_MEM_INTERNAL, .capacity_bytes = 16, .frame_size = 2};
   TEST_CHECK(abuf_reinit(b, &re_cfg) == ABUF_OK, "abuf_reinit 2B");
   abuf_frame_size(b, &fsize);
   TEST_CHECK(fsize == 2, "nowy frame_size == 2");
 
-  // Próba reinit ponad zaalokowany rozmiar musi zwrócić ABUF_ERR_NO_MEM
   abuf_cfg_t too_big = {
       .mem = ABUF_MEM_INTERNAL, .capacity_bytes = 64, .frame_size = 2};
   TEST_CHECK(abuf_reinit(b, &too_big) == ABUF_ERR_NO_MEM,
@@ -135,9 +135,9 @@ static bool test_adec_unit(void) {
              "nieobslugiwany kodek");
   TEST_CHECK(dec == NULL, "out == NULL po bledzie");
 
-  adec_cfg_t cfg = {.codec = ADEC_CODEC_MP3};
+  adec_cfg_t cfg = {.codec = ADEC_CODEC_FLAC};
   TEST_CHECK(adec_create(&cfg, &dec) == ADEC_OK && dec != NULL,
-             "adec_create MP3");
+             "adec_create FLAC");
 
   adec_info_t info = {0};
   TEST_CHECK(adec_get_info(dec, &info) == ADEC_OK, "adec_get_info");
@@ -175,26 +175,23 @@ static bool test_ai2s_unit(void) {
       .role = I2S_ROLE_MASTER,
       .is_tx = true,
       .audio_cfg = {.rate = 44100, .bits = 16, .mode = 2, .frame_size = 4},
-      .gpio_cfg = {.mclk_gpio = 4,
-                   .bclk_gpio = 5,
-                   .ws_gpio = 6,
-                   .dout_gpio = 7,
-                   .din_gpio = -1},
+      .gpio_cfg = {.mclk_gpio = TEST_I2S_MCLK_GPIO,
+                   .bclk_gpio = TEST_I2S_BCLK_GPIO,
+                   .ws_gpio = TEST_I2S_WS_GPIO,
+                   .dout_gpio = TEST_I2S_DOUT_GPIO,
+                   .din_gpio = TEST_I2S_DIN_GPIO},
       .dma_cfg = {.dma_buf_count = 4, .dma_buf_len = 256, .auto_clear = true},
   };
 
   ai2s_err_t err = ai2s_create(&cfg, &i2s);
   TEST_CHECK(err == AI2S_OK && i2s != NULL, "ai2s_create TX");
 
-  // Rekonfiguracja wymaga wyłączonego kanału (domyślnie po create jest
-  // wyłączony)
   ai2s_audio_cfg_t cfg_48k = {
       .rate = 48000, .bits = 16, .mode = 2, .frame_size = 4};
   TEST_CHECK(ai2s_reconfig(i2s, &cfg_48k) == AI2S_OK, "ai2s_reconfig 48kHz");
 
   TEST_CHECK(ai2s_enable(i2s) == AI2S_OK, "ai2s_enable");
 
-  // Zapis niewyrównany do frame_size (4B) musi zwrócić AI2S_ERR_INVALID_ARG
   uint8_t silence[256] = {0};
   size_t written = 0;
   TEST_CHECK(ai2s_write(i2s, silence, 255, &written) == AI2S_ERR_INVALID_ARG,
@@ -221,13 +218,14 @@ static bool test_ai2s_unit(void) {
 
 /* ====================================================================
  * 4. TEST INTEGRACYJNY POTOKU: Producer -> abuf -> adec -> abuf -> (ai2s)
+ *    100% ZERO-COPY (bez buforów tymczasowych)
  * ==================================================================== */
 typedef struct {
   abuf_t buf_cmp;
   abuf_t buf_pcm;
   adec_t dec;
-  ai2s_t i2s; // Opcjonalne wyjście I2S (może być NULL)
-  size_t mp3_size;
+  ai2s_t i2s;
+  size_t file_size;
   uint32_t pcm_frame_size;
 
   _Atomic bool producer_done;
@@ -240,7 +238,7 @@ static void drain_pcm_buffer(test_ctx_t *ctx) {
   while (true) {
     void *ptr = NULL;
     size_t avail = 0;
-    abuf_read_acquire(ctx->buf_pcm, &ptr, 8192, &avail);
+    abuf_read_acquire(ctx->buf_pcm, &ptr, MAX_PCM_FRAME_BYTES, &avail);
     if (avail == 0) {
       break;
     }
@@ -260,21 +258,21 @@ static void producer_task(void *arg) {
 
   ESP_LOGI(TAG, "[Producer] Start na rdzeniu %d", xPortGetCoreID());
 
-  while (offset < ctx->mp3_size && !atomic_load(&ctx->abort_test)) {
+  while (offset < ctx->file_size && !atomic_load(&ctx->abort_test)) {
     void *dst = NULL;
     size_t acquired = 0;
 
-    abuf_write_acquire(ctx->buf_cmp, &dst, 4096, &acquired);
+    abuf_write_acquire(ctx->buf_cmp, &dst, MAX_CMP_READ_BYTES, &acquired);
     if (acquired == 0) {
       abuf_wait_space(ctx->buf_cmp, 10);
       continue;
     }
 
-    if (offset + acquired > ctx->mp3_size) {
-      acquired = ctx->mp3_size - offset;
+    if (offset + acquired > ctx->file_size) {
+      acquired = ctx->file_size - offset;
     }
 
-    memcpy(dst, test5s_mp3_start + offset, acquired);
+    memcpy(dst, test5s_flac_start + offset, acquired);
     abuf_write_commit(ctx->buf_cmp, acquired);
     offset += acquired;
   }
@@ -287,34 +285,33 @@ static void producer_task(void *arg) {
 static void decoder_task(void *arg) {
   test_ctx_t *ctx = (test_ctx_t *)arg;
   uint32_t total_pcm_bytes = 0;
-  uint8_t *pcm_scratch = malloc(8192);
-
-  if (!pcm_scratch) {
-    ESP_LOGE(TAG, "[Decoder] Brak pamieci na pcm_scratch");
-    atomic_store(&ctx->abort_test, true);
-    atomic_store(&ctx->consumer_done, true);
-    vTaskDelete(NULL);
-    return;
-  }
 
   ESP_LOGI(TAG, "[Decoder] Start na rdzeniu %d", xPortGetCoreID());
 
   while (!atomic_load(&ctx->abort_test)) {
-    // 1. Opróżnij cały bufor PCM (w pętli, na wypadek zawinięcia pierścienia)
+    // 1. Opróżnij bufor PCM (zero-copy -> ai2s_write)
     drain_pcm_buffer(ctx);
 
     // 2. Sprawdź warunek zakończenia
     size_t cmp_fill = 0, pcm_fill = 0;
     abuf_fill(ctx->buf_cmp, &cmp_fill);
     abuf_fill(ctx->buf_pcm, &pcm_fill);
-    if (atomic_load(&ctx->producer_done) && cmp_fill == 0 && pcm_fill == 0) {
+    bool prod_done = atomic_load(&ctx->producer_done);
+
+    if (prod_done && cmp_fill == 0 && pcm_fill == 0) {
       break;
     }
 
-    // 3. Pobierz skompresowane dane
+    // Poczekaj aż uzbiera się pełna ramka wejściowa FLAC (lub koniec pliku)
+    if (!prod_done && cmp_fill < MAX_CMP_READ_BYTES) {
+      abuf_wait_data(ctx->buf_cmp, 5);
+      continue;
+    }
+
+    // 3. Zarezerwuj okno wejściowe zero-copy w buf_cmp
     void *in_ptr = NULL;
     size_t in_len = 0;
-    abuf_read_acquire(ctx->buf_cmp, &in_ptr, 4096, &in_len);
+    abuf_read_acquire(ctx->buf_cmp, &in_ptr, MAX_CMP_READ_BYTES, &in_len);
     if (in_len == 0) {
       abuf_wait_data(ctx->buf_cmp, 10);
       continue;
@@ -323,58 +320,32 @@ static void decoder_task(void *arg) {
     abuf_fill(ctx->buf_cmp, &cmp_fill);
     bool is_eos = atomic_load(&ctx->producer_done) && (cmp_fill == in_len);
 
-    // 4. Zarezerwuj okno wyjściowe PCM (zero-copy lub fallback przy zawijaniu
-    // bufora)
+    // 4. Zarezerwuj okno wyjściowe zero-copy w buf_pcm
     void *out_ptr = NULL;
     size_t out_cap = 0;
-    bool using_scratch = false;
+    abuf_write_acquire(ctx->buf_pcm, &out_ptr, MAX_PCM_FRAME_BYTES, &out_cap);
 
-    abuf_write_acquire(ctx->buf_pcm, &out_ptr, 8192, &out_cap);
-    if (out_cap < 8192) {
-      // Zwolnij okno zera-copy; sprawdź czy bufor jest pełny, czy tylko zawija
-      // się na końcu
+    if (out_cap < MAX_PCM_FRAME_BYTES) {
       abuf_write_commit(ctx->buf_pcm, 0);
-
-      size_t total_space = 0;
-      abuf_space(ctx->buf_pcm, &total_space);
-      if (total_space < 8192) {
-        abuf_read_release(ctx->buf_cmp, 0);
-        abuf_wait_space(ctx->buf_pcm, 10);
-        continue;
-      }
-
-      // Miejsce jest dostępne, ale podzielone granicą pierścienia -> użyj
-      // scratch + abuf_write
-      out_ptr = pcm_scratch;
-      out_cap = 8192;
-      using_scratch = true;
+      abuf_read_release(ctx->buf_cmp, 0);
+      abuf_wait_space(ctx->buf_pcm, 10);
+      continue;
     }
 
-    // 5. Dekoduj
+    // 5. Dekoduj bezpośrednio z buf_cmp do buf_pcm (100% zero-copy)
     size_t consumed = 0, produced = 0;
     adec_info_t info = {0};
     adec_err_t err = adec_decode(ctx->dec, in_ptr, in_len, is_eos, &consumed,
                                  out_ptr, out_cap, &produced, &info);
 
-    // 6. Aktualizacja buforów
+    // 6. Zatwierdź dane wejściowe
     abuf_read_release(ctx->buf_cmp, consumed);
 
-    if (using_scratch) {
-      if (produced > 0) {
-        size_t written = 0;
-        abuf_write(ctx->buf_pcm, pcm_scratch, produced, &written);
-        if (written != produced) {
-          ESP_LOGE(TAG, "[Decoder] Niepelny zapis z pcm_scratch (%u/%u)",
-                   (unsigned)written, (unsigned)produced);
-          atomic_store(&ctx->abort_test, true);
-          break;
-        }
-      }
-    } else {
-      abuf_write_commit(ctx->buf_pcm, produced);
-    }
-
     if (err == ADEC_ERR_FORMAT_CHANGED) {
+      // Anuluj otwarte okno przed reinit() bufora, ale zachowaj już zdekodowane
+      // dane
+      abuf_write_commit(ctx->buf_pcm, 0);
+
       uint8_t container_bytes = (info.bits == 24) ? 4 : (info.bits / 8);
       uint32_t new_frame_size = (uint32_t)info.channels * container_bytes;
       ESP_LOGI(TAG,
@@ -385,7 +356,7 @@ static void decoder_task(void *arg) {
       if (new_frame_size > 0 && new_frame_size != ctx->pcm_frame_size) {
         drain_pcm_buffer(ctx);
         abuf_cfg_t re_pcm = {.mem = ABUF_MEM_PSRAM,
-                             .capacity_bytes = 64 * 1024,
+                             .capacity_bytes = PCM_BUF_CAPACITY_BYTES,
                              .frame_size = new_frame_size};
         if (abuf_reinit(ctx->buf_pcm, &re_pcm) != ABUF_OK) {
           ESP_LOGE(TAG, "[Decoder] Blad abuf_reinit dla nowego formatu!");
@@ -409,21 +380,35 @@ static void decoder_task(void *arg) {
           }
         }
       }
-      atomic_store(&ctx->format_changed, true);
-    } else if (err == ADEC_ERR_NO_SPACE) {
-      continue;
-    } else if (err != ADEC_OK) {
-      ESP_LOGE(TAG, "[Decoder] Blad dekodowania: %s", adec_err_to_str(err));
-      atomic_store(&ctx->abort_test, true);
-      break;
-    } else if (consumed == 0 && produced == 0) {
-      if (is_eos) {
-        // Odrzuć nieskonsumowane bajty na samym końcu pliku (np. tag ID3v1)
-        abuf_read_acquire(ctx->buf_cmp, &in_ptr, cmp_fill, &in_len);
-        abuf_read_release(ctx->buf_cmp, in_len);
-        break;
+
+      // Zatwierdź pierwszą ramkę już po rekonfiguracji buf_pcm i I2S
+      if (produced > 0) {
+        void *new_out = NULL;
+        size_t new_cap = 0;
+        abuf_write_acquire(ctx->buf_pcm, &new_out, produced, &new_cap);
+        if (new_out != out_ptr) {
+          memmove(new_out, out_ptr, produced);
+        }
+        abuf_write_commit(ctx->buf_pcm, produced);
       }
-      abuf_wait_data(ctx->buf_cmp, 10);
+      atomic_store(&ctx->format_changed, true);
+    } else {
+      abuf_write_commit(ctx->buf_pcm, produced);
+
+      if (err == ADEC_ERR_NO_SPACE) {
+        continue;
+      } else if (err != ADEC_OK) {
+        ESP_LOGE(TAG, "[Decoder] Blad dekodowania: %s", adec_err_to_str(err));
+        atomic_store(&ctx->abort_test, true);
+        break;
+      } else if (consumed == 0 && produced == 0) {
+        if (is_eos) {
+          abuf_read_acquire(ctx->buf_cmp, &in_ptr, cmp_fill, &in_len);
+          abuf_read_release(ctx->buf_cmp, in_len);
+          break;
+        }
+        abuf_wait_data(ctx->buf_cmp, 10);
+      }
     }
 
     if (produced > 0) {
@@ -432,7 +417,6 @@ static void decoder_task(void *arg) {
   }
 
   drain_pcm_buffer(ctx);
-  free(pcm_scratch);
 
   ESP_LOGI(TAG, "[Decoder] Zakończono. Wyprodukowano PCM: %u bajtów.",
            (unsigned)total_pcm_bytes);
@@ -444,15 +428,16 @@ static bool test_pipeline_e2e(bool with_i2s) {
   ESP_LOGI(TAG, "=== [4/4] Test potoku E2E (with_i2s=%d) ===", with_i2s);
 
   test_ctx_t ctx = {0};
-  ctx.mp3_size = (size_t)(test5s_mp3_end - test5s_mp3_start);
+  ctx.file_size = (size_t)(test5s_flac_end - test5s_flac_start);
   ctx.pcm_frame_size = 4;
 
-  TEST_CHECK(ctx.mp3_size > 0, "osadzony plik test5s.mp3 nie jest pusty");
+  TEST_CHECK(ctx.file_size > 0, "osadzony plik test5s.flac nie jest pusty");
 
-  abuf_cfg_t cfg_cmp = {
-      .mem = ABUF_MEM_INTERNAL, .capacity_bytes = 32 * 1024, .frame_size = 1};
+  abuf_cfg_t cfg_cmp = {.mem = ABUF_MEM_PSRAM,
+                        .capacity_bytes = CMP_BUF_CAPACITY_BYTES,
+                        .frame_size = 1};
   abuf_cfg_t cfg_pcm = {.mem = ABUF_MEM_PSRAM,
-                        .capacity_bytes = 64 * 1024,
+                        .capacity_bytes = PCM_BUF_CAPACITY_BYTES,
                         .frame_size = ctx.pcm_frame_size};
 
   TEST_CHECK(abuf_create(&cfg_cmp, &ctx.buf_cmp) == ABUF_OK, "create buf_cmp");
@@ -461,7 +446,7 @@ static bool test_pipeline_e2e(bool with_i2s) {
     return false;
   }
 
-  adec_cfg_t dec_cfg = {.codec = ADEC_CODEC_MP3};
+  adec_cfg_t dec_cfg = {.codec = ADEC_CODEC_FLAC};
   if (adec_create(&dec_cfg, &ctx.dec) != ADEC_OK) {
     abuf_destroy(ctx.buf_cmp);
     abuf_destroy(ctx.buf_pcm);
@@ -474,12 +459,13 @@ static bool test_pipeline_e2e(bool with_i2s) {
         .role = I2S_ROLE_MASTER,
         .is_tx = true,
         .audio_cfg = {.rate = 44100, .bits = 16, .mode = 2, .frame_size = 4},
-        .gpio_cfg = {.mclk_gpio = GPIO_NUM_NC,
+        .gpio_cfg = {.mclk_gpio = TEST_I2S_MCLK_GPIO,
                      .bclk_gpio = TEST_I2S_BCLK_GPIO,
                      .ws_gpio = TEST_I2S_WS_GPIO,
                      .dout_gpio = TEST_I2S_DOUT_GPIO,
-                     .din_gpio = GPIO_NUM_NC},
-        .dma_cfg = {.dma_buf_count = 6, .dma_buf_len = 512, .auto_clear = true},
+                     .din_gpio = TEST_I2S_DIN_GPIO},
+        // 480 ramek * 8 B = 3840 B <= 4092 B (limit deskryptora DMA ESP32-S3)
+        .dma_cfg = {.dma_buf_count = 6, .dma_buf_len = 480, .auto_clear = true},
     };
     if (ai2s_create(&i2s_cfg, &ctx.i2s) != AI2S_OK ||
         ai2s_enable(ctx.i2s) != AI2S_OK) {
@@ -494,10 +480,9 @@ static bool test_pipeline_e2e(bool with_i2s) {
   }
 
   xTaskCreatePinnedToCore(producer_task, "prod_task", 4096, &ctx, 5, NULL, 0);
-  xTaskCreatePinnedToCore(decoder_task, "dec_task", 4096, &ctx, 5, NULL, 1);
+  xTaskCreatePinnedToCore(decoder_task, "dec_task", 16384, &ctx, 5, NULL, 1);
 
-  int timeout =
-      1500; // 15 sekund (z zapasem pod zegar I2S w czasie rzeczywistym)
+  int timeout = 1500;
   while (timeout-- > 0) {
     if (atomic_load(&ctx.producer_done) && atomic_load(&ctx.consumer_done)) {
       break;
@@ -510,7 +495,6 @@ static bool test_pipeline_e2e(bool with_i2s) {
     ESP_LOGE(TAG, "Test E2E przerwany (timeout=%d, abort=%d)", timeout,
              atomic_load(&ctx.abort_test));
     atomic_store(&ctx.abort_test, true);
-    // Daj taskom chwilę na bezpieczne wyjście z pętli przed abuf_destroy()
     vTaskDelay(pdMS_TO_TICKS(50));
     pass = false;
   } else {
@@ -521,9 +505,9 @@ static bool test_pipeline_e2e(bool with_i2s) {
     abuf_get_diag(ctx.buf_pcm, &d_pcm);
     adec_get_diag(ctx.dec, &d_dec);
 
-    ESP_LOGI(TAG, "buf_cmp: written=%llu, read=%llu (mp3=%u)",
+    ESP_LOGI(TAG, "buf_cmp: written=%llu, read=%llu (flac=%u)",
              (unsigned long long)d_cmp.fr_written,
-             (unsigned long long)d_cmp.fr_read, (unsigned)ctx.mp3_size);
+             (unsigned long long)d_cmp.fr_read, (unsigned)ctx.file_size);
     ESP_LOGI(TAG, "adec:    in=%llu, out=%llu, frames=%lu, errors=%lu",
              (unsigned long long)d_dec.bytes_in,
              (unsigned long long)d_dec.bytes_out,
@@ -535,7 +519,7 @@ static bool test_pipeline_e2e(bool with_i2s) {
 
     if (!atomic_load(&ctx.format_changed))
       pass = false;
-    if (d_cmp.fr_written != ctx.mp3_size)
+    if (d_cmp.fr_written != ctx.file_size)
       pass = false;
     if (d_cmp.fr_read != d_cmp.fr_written)
       pass = false;
@@ -580,9 +564,8 @@ void run_all_tests(void) {
   ok &= test_abuf_unit();
   ok &= test_adec_unit();
   ok &= test_ai2s_unit();
-  ok &= test_pipeline_e2e(
-      false); // Szybki test dekodera bez blokowania na zegarze I2S
-  ok &= test_pipeline_e2e(true); // Pełny test potoku z wyjściem DMA I2S
+  ok &= test_pipeline_e2e(false);
+  ok &= test_pipeline_e2e(true);
 
   ESP_LOGI(TAG, "==========================================");
   ESP_LOGI(TAG, "PODSUMOWANIE WSZYSTKICH TESTÓW: %s", ok ? "PASS" : "FAIL");
