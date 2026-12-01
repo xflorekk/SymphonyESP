@@ -276,6 +276,43 @@ abuf_err_t abuf_write_acquire(abuf_t b, void **ptr, size_t max_bytes,
 abuf_err_t abuf_write_commit(abuf_t b, size_t bytes);
 
 /**
+ * @brief Pomija nieużywaną końcówkę tablicy i zawija write_frame na indeks 0
+ *        (mechanizm Bip-Buffer dla 100% zero-copy).
+ *
+ * @details
+ * Gdy ciągłe miejsce od write_frame do fizycznego końca tablicy jest mniejsze
+ * niż wymagany rozmiar pojedynczej ramki (np. ramki PCM dekodera), producent
+ * może zamknąć bieżące okrążenie w miejscu write_frame i przeskoczyć na
+ * początek tablicy (indeks 0), gdzie dostępne jest większe ciągłe okno.
+ * Konsument odczyta dane do punktu zawinięcia, po czym automatycznie wróci
+ * na indeks 0.
+ *
+ * @param[in] b Uchwyt. Nie może być NULL.
+ *
+ * @return
+ *      - ABUF_OK              — write_frame przestawione na 0; kolejne
+ *                               abuf_write_acquire() zwróci ciągłe okno od
+ *                               początku tablicy
+ *      - ABUF_ERR_INVALID_ARG — b == NULL
+ *      - ABUF_ERR_FAIL        — zawinięcie niemożliwe w obecnym stanie
+ *                               (write_frame < read_frame lub read_frame == 0,
+ *                               czyli początek tablicy nie jest jeszcze wolny;
+ *                               producent powinien użyć abuf_wait_space())
+ *
+ * @pre
+ *      - Tylko JEDEN producent woła tę funkcję dla danego bufora.
+ *      - Brak otwartego okna write_acquire (po abuf_write_acquire należy
+ *        najpierw wywołać abuf_write_commit(b, 0)).
+ *
+ * @post
+ *      - Po ABUF_OK: write_frame == 0, a pominięte ramki na końcu tablicy
+ *        nie są wliczane do fill ani space aż do momentu, gdy konsument
+ *        osiągnie punkt zawinięcia.
+ *      - Po ABUF_ERR_FAIL / ABUF_ERR_INVALID_ARG: stan bufora bez zmian.
+ */
+abuf_err_t abuf_write_wrap(abuf_t b);
+
+/**
  * @brief Rezerwuje ciągłe okno odczytu w buforze (konsument, SPSC).
  *
  * @param[in]  b         Uchwyt. Nie może być NULL.

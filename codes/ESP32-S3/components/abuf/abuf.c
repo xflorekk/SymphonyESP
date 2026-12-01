@@ -1,23 +1,10 @@
-/**
- * @file abuf.c
- * @brief Implementacja bufora cyklicznego SPSC.
- *
- * Kluczowe decyzje implementacyjne (patrz abuf.h i komentarze poniżej):
- *  - Struktura kontrolna ZAWSZE w internal RAM (atomiki w PSRAM nie działają
- *    na ESP32-S3 - instrukcja S32C1I nie jest wspierana dla PSRAM).
- *  - Tablica danych wg cfg->mem, wyrównana do 64 B pod esp_cache_msync.
- *  - Indeksy w ramkach, nie bajtach - z definicji wyrównanie do ramki.
- *  - Reguła pustej ramki: użyteczna pojemność = capacity_frames - 1.
- *  - Dla danych w PSRAM: cache sync (C2M przed publikacją write_frame,
- *    M2C przed zwróceniem wskaźnika z read_acquire), bo S3 nie ma
- *    sprzętowej spójności cache między rdzeniami.
- *  - Notyfikacje przez xTaskNotifyGive (nie semafory) - lżejsze, bez
- *    inwersji priorytetów.
- */
-
 #include "abuf.h"
 #include <stdatomic.h>
 #include <string.h>
+
+#if ABUF_PLATFORM_ESP
+#include <esp_memory_utils.h>
+#endif
 
 #if ABUF_STRICT_FRAME
 #include <assert.h>
@@ -25,26 +12,26 @@
 
 struct abuf_s {
   uint8_t *data;
-  size_t allocated_bytes;   /* ile faktycznie zaalokowano*/
+  size_t allocated_bytes;   /* ile faktycznie zaalokowano */
   uint32_t capacity_frames; /* fizyczna liczba ramek (z zawsze pustą) */
   uint32_t frame_size;      /* bajty na ramkę, stałe przez życie bufora */
   bool data_in_psram;       /* czy dane wymagają cache sync */
 
-  /* Indeksy SPSC, atomowe. Producent modyfikuje write_frame,
-   * konsument read_frame - żadnych wspólnych zapisów. */
+  /* Indeksy SPSC, atomowe.
+   * Niezmiennik dla wrap_frame (Bip-Buffer):
+   *  - wrap_frame == 0: brak wczesnego zawinięcia (koniec tablicy =
+   * capacity_frames)
+   *  - wrap_frame != 0: 0 <= write_frame < read_frame <= wrap_frame <
+   * capacity_frames Producent ustawia wrap_frame przy skoku w->0 (tylko gdy w
+   * >= r && r > 0), konsument zeruje wrap_frame po osiągnięciu go przez
+   * read_frame. */
   _Atomic uint32_t write_frame;
   _Atomic uint32_t read_frame;
+  _Atomic uint32_t wrap_frame;
 
-  /* Zarejestrowane taski (0 = nikt nie czeka). uintptr_t zamiast void*
-   * dla przenośności i uniknięcia problemów z _Atomic(void*) na niektórych
-   * kompilatorach. */
   _Atomic uintptr_t reader_task;
   _Atomic uintptr_t writer_task;
 
-  /* Liczniki diagnostyczne. Każdy zapisywany przez jedną stronę:
-   *  - fr_written, fr_hwm, fr_overrun: tylko producent
-   *  - fr_read, fr_underrun: tylko konsument
-   * Wystarczy volatile (atomowość nie jest wymagana dla diagnostyki). */
   volatile uint64_t fr_written;
   volatile uint64_t fr_read;
   volatile uint32_t fr_hwm;
@@ -52,8 +39,6 @@ struct abuf_s {
   volatile uint32_t fr_underrun;
 
 #if ABUF_STRICT_FRAME
-  /* Debug-only śledzenie ostatniego acquire, do wykrycia
-   * commit/release bez acquire. Nie kompilowane w release. */
   size_t debug_write_acquired;
   size_t debug_read_acquired;
 #endif
@@ -63,10 +48,29 @@ struct abuf_s {
  * Helpery wewnętrzne
  * ==================================================================== */
 
+static inline uint32_t calc_used_frames(uint32_t w, uint32_t r, uint32_t wf,
+                                        uint32_t cap) {
+  if (w >= r) {
+    return w - r;
+  }
+  uint32_t end = (wf != 0) ? wf : cap;
+  return (end - r) + w;
+}
+
 static inline uint32_t used_frames(abuf_t b) {
   uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_acquire);
   uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_acquire);
-  return (w - r + b->capacity_frames) % b->capacity_frames;
+  uint32_t wf = atomic_load_explicit(&b->wrap_frame, memory_order_acquire);
+  return calc_used_frames(w, r, wf, b->capacity_frames);
+}
+
+static inline uint32_t free_frames_count(abuf_t b) {
+  uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_acquire);
+  uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_acquire);
+  if (w < r) {
+    return r - 1 - w;
+  }
+  return (b->capacity_frames - 1) - (w - r);
 }
 
 #if ABUF_USE_CACHE_MSYNC && ABUF_PLATFORM_ESP
@@ -91,7 +95,6 @@ static void cache_sync_m2c(abuf_t b, void *ptr, size_t size) {
   uintptr_t start = addr & ~(uintptr_t)(ABUF_CACHE_LINE - 1);
   uintptr_t end =
       (addr + size + ABUF_CACHE_LINE - 1) & ~(uintptr_t)(ABUF_CACHE_LINE - 1);
-  /* Dla M2C nie używamy UNALIGNED. Zakres jest już wyrównany. */
   esp_err_t err =
       esp_cache_msync((void *)start, end - start, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
   if (err != ESP_OK) {
@@ -104,7 +107,7 @@ static void cache_sync_m2c(abuf_t b, void *ptr, size_t size) {
 #endif
 
 /* ====================================================================
- * API: create / destroy
+ * API: create / reinit / destroy
  * ==================================================================== */
 
 abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
@@ -119,14 +122,10 @@ abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
 
   uint32_t capacity_frames = cfg->capacity_bytes / cfg->frame_size;
   size_t data_size = (size_t)capacity_frames * cfg->frame_size;
-  /* Pad do linii cache, żeby msync mógł operować na pełnych liniach
-   * bez wychodzenia poza alokację. */
   size_t padded_size =
       (data_size + ABUF_CACHE_LINE - 1) & ~((size_t)ABUF_CACHE_LINE - 1);
 
 #if ABUF_PLATFORM_ESP
-  /* Struktura kontrolna ZAWSZE w internal RAM - atomiki w PSRAM nie działają.
-   */
   abuf_t b =
       heap_caps_calloc(1, sizeof(*b), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 #else
@@ -140,21 +139,17 @@ abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
   b->frame_size = cfg->frame_size;
 
 #if ABUF_PLATFORM_ESP
-  /* Wybierz caps na podstawie cfg->mem - JEDEN switch, JEDNA alokacja. */
   uint32_t caps;
   switch (cfg->mem) {
   case ABUF_MEM_PSRAM:
     caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    b->data_in_psram = true;
     break;
   case ABUF_MEM_DMA:
     caps = MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
-    b->data_in_psram = false; /* patrz komentarz w abuf.h */
     break;
   case ABUF_MEM_INTERNAL:
   default:
     caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    b->data_in_psram = false;
     break;
   }
   b->data = heap_caps_aligned_alloc(ABUF_CACHE_LINE, padded_size, caps);
@@ -162,6 +157,7 @@ abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
     heap_caps_free(b);
     return ABUF_ERR_NO_MEM;
   }
+  b->data_in_psram = esp_ptr_external_ram(b->data);
 #else
   (void)cfg->mem;
   b->data_in_psram = false;
@@ -174,6 +170,7 @@ abuf_err_t abuf_create(const abuf_cfg_t *cfg, abuf_t *out) {
 
   atomic_init(&b->write_frame, 0);
   atomic_init(&b->read_frame, 0);
+  atomic_init(&b->wrap_frame, 0);
   atomic_init(&b->reader_task, (uintptr_t)0);
   atomic_init(&b->writer_task, (uintptr_t)0);
 
@@ -189,7 +186,6 @@ abuf_err_t abuf_reinit(abuf_t b, const abuf_cfg_t *cfg) {
   if (cfg->capacity_bytes < 2 * cfg->frame_size)
     return ABUF_ERR_TOO_SMALL;
 
-  // Sprawdź, czy nikt nie czeka (zgodnie z @pre, ale dla bezpieczeństwa)
   if (atomic_load_explicit(&b->reader_task, memory_order_acquire) != 0 ||
       atomic_load_explicit(&b->writer_task, memory_order_acquire) != 0) {
     return ABUF_ERR_FAIL;
@@ -200,27 +196,29 @@ abuf_err_t abuf_reinit(abuf_t b, const abuf_cfg_t *cfg) {
   size_t padded_size =
       (data_size + ABUF_CACHE_LINE - 1) & ~((size_t)ABUF_CACHE_LINE - 1);
 
-  // KLUCZOWE: Nie alokujemy! Sprawdzamy, czy zmieści się w starym buforze.
   if (padded_size > b->allocated_bytes) {
     ABUF_LOGE("reinit: request %u B > allocated %u B", (unsigned)padded_size,
               (unsigned)b->allocated_bytes);
     return ABUF_ERR_NO_MEM;
   }
 
-  // Aplikujemy nowe parametry
   b->capacity_frames = new_capacity_frames;
   b->frame_size = cfg->frame_size;
 
-  // Zerujemy indeksy, bo zmienił się format (stare dane są bezużyteczne)
+  atomic_store_explicit(&b->wrap_frame, 0, memory_order_relaxed);
   atomic_store_explicit(&b->write_frame, 0, memory_order_release);
   atomic_store_explicit(&b->read_frame, 0, memory_order_release);
 
-  // Zerujemy diagnostykę (bo to nowy utwór/format)
   b->fr_written = 0;
   b->fr_read = 0;
   b->fr_hwm = 0;
   b->fr_overrun = 0;
   b->fr_underrun = 0;
+
+#if ABUF_STRICT_FRAME
+  b->debug_write_acquired = 0;
+  b->debug_read_acquired = 0;
+#endif
 
   return ABUF_OK;
 }
@@ -229,7 +227,6 @@ abuf_err_t abuf_destroy(abuf_t b) {
   if (!b)
     return ABUF_ERR_INVALID_ARG;
 
-  /* Sprawdź, czy nikt nie czeka - inaczej use-after-free. */
   if (atomic_load_explicit(&b->reader_task, memory_order_acquire) != 0 ||
       atomic_load_explicit(&b->writer_task, memory_order_acquire) != 0) {
     return ABUF_ERR_FAIL;
@@ -257,18 +254,16 @@ abuf_err_t abuf_write_acquire(abuf_t b, void **ptr, size_t max_bytes,
   uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_relaxed);
   uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_acquire);
 
-  uint32_t used = (w - r + b->capacity_frames) % b->capacity_frames;
-  uint32_t free_frames = b->capacity_frames - 1 - used; /* -1: pusta ramka */
-
-  /* Ciągłe miejsce od w do końca (lub do r, gdy w >= r). */
   uint32_t contig;
   if (w < r) {
-    contig = r - w;
+    /* Dotyczy zarówno zwykłego zawinięcia, jak i aktywnego wrap_frame */
+    contig = r - 1 - w;
   } else {
+    uint32_t free_total = (b->capacity_frames - 1) - (w - r);
     contig = b->capacity_frames - w;
+    if (contig > free_total)
+      contig = free_total;
   }
-  if (contig > free_frames)
-    contig = free_frames;
 
   uint32_t max_frames = (uint32_t)(max_bytes / b->frame_size);
   if (contig > max_frames)
@@ -304,38 +299,61 @@ abuf_err_t abuf_write_commit(abuf_t b, size_t bytes) {
 
 #if ABUF_STRICT_FRAME
   if (bytes > b->debug_write_acquired) {
-    ABUF_LOGW("write_commit: bytes=%u > acquired=%u (contract violation; "
-              "UB in release)",
-              (unsigned)bytes, (unsigned)b->debug_write_acquired);
+    ABUF_LOGE("write_commit: bytes=%u > acquired=%u", (unsigned)bytes,
+              (unsigned)b->debug_write_acquired);
+    assert(bytes <= b->debug_write_acquired);
+    return ABUF_ERR_INVALID_ARG;
   }
   b->debug_write_acquired = 0;
 #endif
 
   uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_relaxed);
   uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_acquire);
+  uint32_t wf = atomic_load_explicit(&b->wrap_frame, memory_order_relaxed);
   uint32_t frames = (uint32_t)(bytes / b->frame_size);
 
-  /* Cache sync PRZED publikacją indeksu - inaczej konsument mógłby
-   * zobaczyć nowy write_frame, ale stare dane w PSRAM. */
   cache_sync_c2m(b, b->data + (size_t)w * b->frame_size, bytes);
 
   uint32_t new_w = (w + frames) % b->capacity_frames;
 
-  /* Diag: hwm i written - tylko producent, bez atomików. */
   b->fr_written += frames;
-  uint32_t fill_after = (new_w - r + b->capacity_frames) % b->capacity_frames;
+  uint32_t fill_after = calc_used_frames(new_w, r, wf, b->capacity_frames);
   if (fill_after > b->fr_hwm)
     b->fr_hwm = fill_after;
 
-  /* Publish - release gwarantuje, że cache sync i fr_written są widoczne
-   * przed nowym write_frame. */
   atomic_store_explicit(&b->write_frame, new_w, memory_order_release);
 
-  /* Wake reader jeśli czeka. */
   uintptr_t rt = atomic_load_explicit(&b->reader_task, memory_order_acquire);
   if (rt) {
     xTaskNotifyGive((TaskHandle_t)rt);
   }
+  return ABUF_OK;
+}
+
+abuf_err_t abuf_write_wrap(abuf_t b) {
+  if (!b)
+    return ABUF_ERR_INVALID_ARG;
+
+#if ABUF_STRICT_FRAME
+  if (b->debug_write_acquired != 0) {
+    ABUF_LOGE("write_wrap: called with open write_acquire (%u B)",
+              (unsigned)b->debug_write_acquired);
+    assert(b->debug_write_acquired == 0);
+    return ABUF_ERR_FAIL;
+  }
+#endif
+
+  uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_relaxed);
+  uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_acquire);
+
+  /* Zawinięcie możliwe tylko, gdy producent jest w górnej części tablicy
+   * (w >= r) oraz konsument zwolnił już indeks 0 (r > 0). */
+  if (w < r || r == 0) {
+    return ABUF_ERR_FAIL;
+  }
+
+  atomic_store_explicit(&b->wrap_frame, w, memory_order_relaxed);
+  atomic_store_explicit(&b->write_frame, 0, memory_order_release);
   return ABUF_OK;
 }
 
@@ -350,13 +368,23 @@ abuf_err_t abuf_read_acquire(abuf_t b, void **ptr, size_t max_bytes,
 
   uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_acquire);
   uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_relaxed);
+  uint32_t wf = atomic_load_explicit(&b->wrap_frame, memory_order_acquire);
 
-  /* Ciągłe dane od r do w (lub do końca bufora). */
+  /* Przypadek brzegowy: bufor był pusty (w == r > 0) w chwili wywołania
+   * abuf_write_wrap(). Normalizujemy read_frame na 0 i zwalniamy wrap_frame. */
+  if (wf != 0 && r == wf) {
+    atomic_store_explicit(&b->wrap_frame, 0, memory_order_relaxed);
+    r = 0;
+    atomic_store_explicit(&b->read_frame, 0, memory_order_release);
+    wf = 0;
+  }
+
   uint32_t contig;
   if (w >= r) {
     contig = w - r;
   } else {
-    contig = b->capacity_frames - r;
+    uint32_t end = (wf != 0) ? wf : b->capacity_frames;
+    contig = end - r;
   }
 
   uint32_t max_frames = (uint32_t)(max_bytes / b->frame_size);
@@ -371,8 +399,6 @@ abuf_err_t abuf_read_acquire(abuf_t b, void **ptr, size_t max_bytes,
   void *p = b->data + (size_t)r * b->frame_size;
   *acquired = (size_t)contig * b->frame_size;
 
-  /* Cache invalidate PRZED zwróceniem wskaźnika - konsument musi widzieć
-   * dane z PSRAM, nie z własnego (potencjalnie starego) cache. */
   cache_sync_m2c(b, p, *acquired);
 
   if (ptr)
@@ -399,16 +425,25 @@ abuf_err_t abuf_read_release(abuf_t b, size_t bytes) {
 
 #if ABUF_STRICT_FRAME
   if (bytes > b->debug_read_acquired) {
-    ABUF_LOGW("read_release: bytes=%u > acquired=%u (contract violation; "
-              "UB in release)",
-              (unsigned)bytes, (unsigned)b->debug_read_acquired);
+    ABUF_LOGE("read_release: bytes=%u > acquired=%u", (unsigned)bytes,
+              (unsigned)b->debug_read_acquired);
+    assert(bytes <= b->debug_read_acquired);
+    return ABUF_ERR_INVALID_ARG;
   }
   b->debug_read_acquired = 0;
 #endif
 
   uint32_t r = atomic_load_explicit(&b->read_frame, memory_order_relaxed);
+  uint32_t wf = atomic_load_explicit(&b->wrap_frame, memory_order_acquire);
   uint32_t frames = (uint32_t)(bytes / b->frame_size);
-  uint32_t new_r = (r + frames) % b->capacity_frames;
+  uint32_t new_r = r + frames;
+
+  if (wf != 0 && new_r >= wf) {
+    atomic_store_explicit(&b->wrap_frame, 0, memory_order_relaxed);
+    new_r = 0;
+  } else if (new_r >= b->capacity_frames) {
+    new_r %= b->capacity_frames;
+  }
 
   b->fr_read += frames;
 
@@ -435,9 +470,7 @@ abuf_err_t abuf_fill(abuf_t b, size_t *fill) {
 abuf_err_t abuf_space(abuf_t b, size_t *space) {
   if (!b || !space)
     return ABUF_ERR_INVALID_ARG;
-  uint32_t used = used_frames(b);
-  uint32_t free_frames = b->capacity_frames - 1 - used;
-  *space = (size_t)free_frames * b->frame_size;
+  *space = (size_t)free_frames_count(b) * b->frame_size;
   return ABUF_OK;
 }
 
@@ -465,49 +498,49 @@ bool abuf_wait_data(abuf_t b, uint32_t timeout_ms) {
   if (!b)
     return false;
 
-  /* Fast path */
   if (used_frames(b) > 0)
     return true;
+  if (timeout_ms == 0)
+    return false;
 
   TaskHandle_t me = xTaskGetCurrentTaskHandle();
   atomic_store_explicit(&b->reader_task, (uintptr_t)me, memory_order_release);
 
-  /* Re-check po rejestracji - producent mógł zapisać w międzyczasie. */
   if (used_frames(b) > 0) {
     atomic_store_explicit(&b->reader_task, (uintptr_t)0, memory_order_release);
+    /* Wyczyść ewentualną notyfikację wysłaną tuż przed wyrejestrowaniem */
+    ulTaskNotifyTake(pdTRUE, 0);
     return true;
   }
 
-  uint32_t notif;
-  BaseType_t ok = xTaskNotifyWait(0, 0, &notif, pdMS_TO_TICKS(timeout_ms));
+  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms));
 
   atomic_store_explicit(&b->reader_task, (uintptr_t)0, memory_order_release);
-  return ok == pdTRUE;
+  return used_frames(b) > 0;
 }
 
 bool abuf_wait_space(abuf_t b, uint32_t timeout_ms) {
   if (!b)
     return false;
 
-  size_t free_bytes;
-  abuf_space(b, &free_bytes);
-  if (free_bytes > 0)
+  if (free_frames_count(b) > 0)
     return true;
+  if (timeout_ms == 0)
+    return false;
 
   TaskHandle_t me = xTaskGetCurrentTaskHandle();
   atomic_store_explicit(&b->writer_task, (uintptr_t)me, memory_order_release);
 
-  abuf_space(b, &free_bytes);
-  if (free_bytes > 0) {
+  if (free_frames_count(b) > 0) {
     atomic_store_explicit(&b->writer_task, (uintptr_t)0, memory_order_release);
+    ulTaskNotifyTake(pdTRUE, 0);
     return true;
   }
 
-  uint32_t notif;
-  BaseType_t ok = xTaskNotifyWait(0, 0, &notif, pdMS_TO_TICKS(timeout_ms));
+  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms));
 
   atomic_store_explicit(&b->writer_task, (uintptr_t)0, memory_order_release);
-  return ok == pdTRUE;
+  return free_frames_count(b) > 0;
 }
 
 #endif /* ABUF_USE_FREERTOS */
@@ -580,8 +613,8 @@ abuf_err_t abuf_read(abuf_t b, void *dst, size_t bytes, size_t *read) {
 abuf_err_t abuf_flush(abuf_t b) {
   if (!b)
     return ABUF_ERR_INVALID_ARG;
-  /* PRECONDITION: oba taski zatrzymane. Bezpieczne tylko wtedy. */
   uint32_t w = atomic_load_explicit(&b->write_frame, memory_order_acquire);
+  atomic_store_explicit(&b->wrap_frame, 0, memory_order_relaxed);
   atomic_store_explicit(&b->read_frame, w, memory_order_release);
   return ABUF_OK;
 }
