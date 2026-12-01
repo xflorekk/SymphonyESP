@@ -1,9 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
-set(EXTRA_COMPONENT_DIRS
-    "${CMAKE_CURRENT_LIST_DIR}/../components/wifi"
-)
+set(EXTRA_COMPONENT_DIRS "../components")
+set(TEST_COMPONENTS "abuf" "adec" "ai2s")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-
-project(wifi_tests)
+project(symphony_test_app)
