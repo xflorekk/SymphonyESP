@@ -153,14 +153,16 @@ adec_err_t adec_destroy(adec_t dec);
  *                                  (consumed = 0). Pipeline musi zrobić
  *                                  abuf_wait_space() i spróbować ponownie.
  *      - ADEC_ERR_DECODE         — błąd (uszkodzony strumień).
- *      - ADEC_ERR_FORMAT_CHANGED — zmiana formatu. Pipeline MUSI zrobić:
- *                                  rekonfigurację I2S i bufora PCM, a
- *                                  następnie wywołać adec_decode ponownie.
+ *      - ADEC_ERR_FORMAT_CHANGED — wykryto nowy format strumienia (new_info
+ *                                  wypełnione). Pierwsza ramka w nowym
+ *                                  formacie ZOSTAŁA JUŻ zdekodowana (*consumed
+ *                                  i *produced są ważne). Pipeline musi
+ *                                  najpierw zrekonfigurować buf_pcm i I2S,
+ *                                  a następnie zatwierdzić *produced bajtów.
  *
- * @note WYMAGANIA CO DO out_cap: Pipeline MUSI zapewnić, że out_cap jest
- *       wystarczająco duże, by pomieścić największą możliwą ramkę (np. 8192
- *       bajty dla 24-bit stereo). Jeśli out_cap będzie zbyt małe, dekoder
- *       zwróci ADEC_ERR_NO_SPACE.
+ * @note WYMAGANIA CO DO out_cap: Pipeline MUSI zapewnić okno mieszczące całą
+ *       ramkę po konwersji do 32-bit (np. 36 864 B dla FLAC 24-bit/48 kHz
+ *       stereo lub 65 536 B dla 96 kHz).
  *
  * @note KONWERSJA 24-BIT: Jeśli dekoder zwróci 24 bity (3 bajty/próbka),
  *       funkcja automatycznie skonwertuje je do 32-bitowego kontenera (4

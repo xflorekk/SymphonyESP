@@ -14,9 +14,6 @@ struct adec_s {
   adec_diag_t diag;
 };
 
-/**
- * @brief Mapuje nasz enum na wewnętrzny typ Espressif.
- */
 static int adec_to_esp_type(adec_codec_t codec) {
   switch (codec) {
   case ADEC_CODEC_MP3:
@@ -43,6 +40,8 @@ adec_err_t adec_create(const adec_cfg_t *cfg, adec_t *out) {
   if (!cfg || !out) {
     return ADEC_ERR_INVALID_ARG;
   }
+  *out = NULL;
+
   int esp_type = adec_to_esp_type(cfg->codec);
   if (esp_type == -1) {
     return ADEC_ERR_NOT_SUPPORTED;
@@ -73,22 +72,20 @@ adec_err_t adec_reinit(adec_t dec, const adec_cfg_t *cfg) {
     return ADEC_ERR_NOT_SUPPORTED;
   }
 
-  // Zamykamy stary kontekst
   if (dec->handle) {
     esp_audio_simple_dec_close(dec->handle);
     dec->handle = NULL;
   }
 
-  // Otwieramy nowy dla nowego kodeka
+  memset(&dec->info, 0, sizeof(dec->info));
+  memset(&dec->diag, 0, sizeof(dec->diag));
+
   esp_audio_simple_dec_cfg_t ecfg = {.dec_type = esp_type};
   if (esp_audio_simple_dec_open(&ecfg, &dec->handle) != ESP_AUDIO_ERR_OK) {
     return ADEC_ERR_NO_MEM;
   }
 
   dec->codec = cfg->codec;
-  memset(&dec->info, 0, sizeof(dec->info));
-  memset(&dec->diag, 0, sizeof(dec->diag));
-
   return ADEC_OK;
 }
 
@@ -106,7 +103,7 @@ adec_err_t adec_destroy(adec_t dec) {
 adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
                        size_t *consumed, void *out, size_t out_cap,
                        size_t *produced, adec_info_t *new_info) {
-  if (!dec || !in || !out || !consumed || !produced) {
+  if (!dec || !dec->handle || !in || !out || !consumed || !produced) {
     return ADEC_ERR_INVALID_ARG;
   }
 
@@ -117,12 +114,16 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
     return ADEC_OK;
   }
 
-  // Zabezpieczenie przed 24-bitowym overflow:
-  // Jeśli już wiemy, że format to 24-bit, musimy pobrać od dekodera
-  // mniej danych, by po konwersji na 32-bit zmieściły się w out_cap.
+  // Gdy format jest jeszcze nieznany (bits == 0) lub 24-bitowy, ograniczamy
+  // okno wyjściowe o 1/4, aby rozszerzenie próbek 3 B -> 4 B (left-justified)
+  // nigdy nie przekroczyło out_cap — również przy pierwszej ramce strumienia.
   size_t safe_out_cap = out_cap;
-  if (dec->info.bits == 24) {
-    safe_out_cap = (out_cap / 4) * 3; // Konwersja 3 -> 4 bajty
+  if (dec->info.bits == 0 || dec->info.bits == 24) {
+    safe_out_cap = (out_cap / 4) * 3;
+  }
+
+  if (safe_out_cap == 0) {
+    return ADEC_ERR_NO_SPACE;
   }
 
   esp_audio_simple_dec_raw_t raw = {
@@ -141,15 +142,14 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
   esp_audio_err_t err = esp_audio_simple_dec_process(dec->handle, &raw, &frame);
 
   if (err == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
-    // Bufor PCM za mały (np. pipeline dał za mało miejsca).
-    // Zwracamy NO_SPACE, consumed = 0. Pipeline poczeka i da większy bufor.
+    *consumed = raw.consumed;
+    dec->diag.bytes_in += *consumed;
     return ADEC_ERR_NO_SPACE;
   }
 
   if (err == ESP_AUDIO_ERR_DATA_LACK) {
-    // Dekoder potrzebuje więcej danych wejściowych.
-    // Zużył tyle, ile mógł, ale nic nie wyprodukował.
     *consumed = raw.consumed;
+    dec->diag.bytes_in += *consumed;
     return ADEC_OK;
   }
 
@@ -163,7 +163,6 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
   *produced = frame.decoded_size;
   dec->diag.bytes_in += *consumed;
 
-  // Pobieramy info o formacie (może się zmienić w trakcie utworu)
   esp_audio_simple_dec_info_t esp_info = {0};
   bool format_changed = false;
 
@@ -185,21 +184,19 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
     }
   }
 
-  // KONWERSJA 24-BIT -> 32-BIT (Left Justified, In-place)
+  // Konwersja 24-bit (3 B) -> 32-bit left-justified (4 B) w miejscu (in-place)
   if (dec->info.bits == 24 && *produced > 0) {
     size_t num_samples = *produced / 3;
     size_t new_size = num_samples * 4;
 
     if (new_size > out_cap) {
-      // To nie powinno się zdarzyć dzięki safe_out_cap, ale dla bezpieczeństwa
-      ADEC_LOGE("BUG: 24-bit expansion overflow!");
+      ADEC_LOGE("BUG: 24-bit expansion overflow (%u > %u)", (unsigned)new_size,
+                (unsigned)out_cap);
       return ADEC_ERR_NO_SPACE;
     }
 
     uint8_t *ptr = (uint8_t *)out;
-    // Iterujemy od końca, aby nie nadpisać danych przed ich odczytaniem
-    for (int i = num_samples - 1; i >= 0; i--) {
-      // 24-bit sample: B0, B1, B2 (little endian w pamięci)
+    for (int32_t i = (int32_t)num_samples - 1; i >= 0; i--) {
       uint32_t val = ((uint32_t)ptr[i * 3 + 2] << 24) |
                      ((uint32_t)ptr[i * 3 + 1] << 16) |
                      ((uint32_t)ptr[i * 3 + 0] << 8);
@@ -208,7 +205,6 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
     *produced = new_size;
   }
 
-  // Aktualizacja diagnostyki
   dec->diag.bytes_out += *produced;
   if (*produced > 0) {
     dec->diag.frames_decoded++;
@@ -225,31 +221,52 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
 }
 
 adec_err_t adec_reset(adec_t dec) {
-  if (!dec)
+  if (!dec) {
     return ADEC_ERR_INVALID_ARG;
-  if (esp_audio_simple_dec_reset(dec->handle) != ESP_AUDIO_ERR_OK) {
-    return ADEC_ERR_DECODE;
   }
+
+  int esp_type = adec_to_esp_type(dec->codec);
+  if (esp_type == -1) {
+    return ADEC_ERR_NOT_SUPPORTED;
+  }
+
+  // esp_audio_simple_dec_reset() nie resetuje stanu es_parser dla nowego pliku,
+  // dlatego zamykamy i otwieramy kontekst na nowo (bez zerowania dec->diag).
+  if (dec->handle) {
+    esp_audio_simple_dec_close(dec->handle);
+    dec->handle = NULL;
+  }
+
+  memset(&dec->info, 0, sizeof(dec->info));
+
+  esp_audio_simple_dec_cfg_t ecfg = {.dec_type = esp_type};
+  if (esp_audio_simple_dec_open(&ecfg, &dec->handle) != ESP_AUDIO_ERR_OK) {
+    return ADEC_ERR_NO_MEM;
+  }
+
   return ADEC_OK;
 }
 
 adec_err_t adec_get_info(adec_t dec, adec_info_t *out) {
-  if (!dec || !out)
+  if (!dec || !out) {
     return ADEC_ERR_INVALID_ARG;
+  }
   *out = dec->info;
   return ADEC_OK;
 }
 
 adec_err_t adec_get_diag(adec_t dec, adec_diag_t *out) {
-  if (!dec || !out)
+  if (!dec || !out) {
     return ADEC_ERR_INVALID_ARG;
+  }
   *out = dec->diag;
   return ADEC_OK;
 }
 
 adec_err_t adec_reset_diag(adec_t dec) {
-  if (!dec)
+  if (!dec) {
     return ADEC_ERR_INVALID_ARG;
+  }
   memset(&dec->diag, 0, sizeof(dec->diag));
   return ADEC_OK;
 }

@@ -54,8 +54,15 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 
+/**
+ * ESP32-S3 współdzieli L1 Data Cache między CPU0 i CPU1, więc transfery
+ * CPU <-> CPU przez PSRAM są spójne bez esp_cache_msync() (a unieważnianie
+ * linii 64 B przy frame_size < 64 B niszczy niezatwierdzone zapisy sąsiednich
+ * ramek). Włącz 1 tylko wtedy, gdy do bufora w PSRAM pisze/czyta bezpośrednio
+ * kontroler DMA (wymaga wtedy frame_size będącego wielokrotnością 64 B).
+ */
 #ifndef ABUF_USE_CACHE_MSYNC
-#define ABUF_USE_CACHE_MSYNC 1
+#define ABUF_USE_CACHE_MSYNC 0
 #endif
 
 #define ABUF_LOG_TAG "abuf"
