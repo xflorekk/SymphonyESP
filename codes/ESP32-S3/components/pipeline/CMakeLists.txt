@@ -1,0 +1,20 @@
+idf_component_register(
+    SRCS
+        "pipeline.c"
+        "pipeline_in.c"
+        "pipeline_dec.c"
+        "pipeline_out.c"
+    INCLUDE_DIRS
+        "include"
+    PRIV_INCLUDE_DIRS
+        "."
+    REQUIRES
+        adec
+        ai2s
+        freertos
+        esp_common
+    PRIV_REQUIRES
+        abuf
+        heap
+        log
+)
