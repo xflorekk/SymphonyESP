@@ -135,13 +135,19 @@ void pipe_dec_task(void *arg) {
         p->buf_pcm, &pcm_wptr, PIPE_MAX_PCM_FRAME_BYTES, &pcm_wacq);
 
     if (pcm_err == ABUF_OK && pcm_wacq < PIPE_MAX_PCM_FRAME_BYTES) {
+      abuf_write_commit(p->buf_pcm, 0U);
       if (abuf_write_wrap(p->buf_pcm) == ABUF_OK) {
         pcm_err = abuf_write_acquire(p->buf_pcm, &pcm_wptr,
                                      PIPE_MAX_PCM_FRAME_BYTES, &pcm_wacq);
+      } else {
+        pcm_wacq = 0U;
       }
     }
 
     if (pcm_err != ABUF_OK || pcm_wacq < PIPE_MAX_PCM_FRAME_BYTES) {
+      if (pcm_err == ABUF_OK && pcm_wacq > 0U) {
+        abuf_write_commit(p->buf_pcm, 0U);
+      }
       abuf_wait_space(p->buf_pcm, PIPE_WAIT_TIMEOUT_MS);
       continue;
     }
@@ -193,6 +199,7 @@ void pipe_dec_task(void *arg) {
                 adec_decode(p->dec, &eos_dummy, 0U, true, &dummy_cons, pcm_wptr,
                             pcm_wacq, &tail_prod, &new_info);
             if (ferr == ADEC_ERR_FORMAT_CHANGED) {
+              abuf_write_commit(p->buf_pcm, 0U);
               if (!request_format_change(p, &new_info, (uint8_t *)pcm_wptr,
                                          tail_prod)) {
                 if ((xEventGroupGetBits(p->stage_eg) & PIPE_BIT_DEC_RUN) !=
@@ -203,12 +210,15 @@ void pipe_dec_task(void *arg) {
               }
             } else if (ferr == ADEC_OK && tail_prod > 0U) {
               abuf_write_commit(p->buf_pcm, tail_prod);
+            } else {
+              abuf_write_commit(p->buf_pcm, 0U);
             }
 
             atomic_store(&p->decode_eos, true);
             xEventGroupClearBits(p->stage_eg, PIPE_BIT_DEC_RUN);
             xEventGroupSetBits(p->stage_eg, PIPE_BIT_DEC_ACK_STOP);
           } else {
+            abuf_write_commit(p->buf_pcm, 0U);
             abuf_wait_data(p->buf_cmp, PIPE_WAIT_TIMEOUT_MS);
           }
           continue;
@@ -236,8 +246,9 @@ void pipe_dec_task(void *arg) {
       abuf_read_release(p->buf_cmp, consumed);
     }
 
-    /* 6. Obsługa wyniku dekodowania */
+    /* 6. Obsługa wyniku dekodowania (każda gałąź zamyka write_acquire) */
     if (derr == ADEC_ERR_FORMAT_CHANGED) {
+      abuf_write_commit(p->buf_pcm, 0U);
       if (!request_format_change(p, &new_info, (uint8_t *)pcm_wptr, produced)) {
         if ((xEventGroupGetBits(p->stage_eg) & PIPE_BIT_DEC_RUN) != 0U) {
           report_decode_error(p, PIPE_ERR_FAIL);
@@ -247,9 +258,7 @@ void pipe_dec_task(void *arg) {
     }
 
     if (derr == ADEC_OK) {
-      if (produced > 0U) {
-        abuf_write_commit(p->buf_pcm, produced);
-      }
+      abuf_write_commit(p->buf_pcm, produced);
 
       if (consumed == 0U && produced == 0U) {
         if (!using_seam && in_len > 0U && in_len <= PIPE_SEAM_BUF_BYTES) {
@@ -278,6 +287,9 @@ void pipe_dec_task(void *arg) {
       }
       continue;
     }
+
+    /* ADEC_ERR_NO_SPACE lub błąd dekodera — zamykamy otwartą rezerwację 0 B */
+    abuf_write_commit(p->buf_pcm, 0U);
 
     if (derr == ADEC_ERR_NO_SPACE) {
       abuf_wait_space(p->buf_pcm, PIPE_WAIT_TIMEOUT_MS);

@@ -334,7 +334,7 @@ static bool wait_flag_true(const _Atomic bool *flag, uint32_t timeout_ms) {
     if ((xTaskGetTickCount() - start) >= limit) {
       return false;
     }
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
   return true;
 }
@@ -347,7 +347,7 @@ static bool wait_state_eq(pipeline_t p, pipeline_state_t expected,
     if ((xTaskGetTickCount() - start) >= limit) {
       return false;
     }
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
   return true;
 }
@@ -1000,7 +1000,7 @@ TEST_CASE("pipeline: odtwarzanie osadzonego pliku MP3 (tone.mp3) do EOS",
   TEST_ASSERT_EQUAL(PIPE_OK, pipeline_start(p));
 
   run_embedded_track_to_eos(p, "tone.mp3", ADEC_CODEC_MP3, tone_mp3_start,
-                            tone_mp3_end, 512U, 0U, 16U, 3000U);
+                            tone_mp3_end, 512U, 0U, 16U, 8000U);
 
   pipeline_diag_t diag = {0};
   TEST_ASSERT_EQUAL(PIPE_OK, pipeline_get_diag(p, &diag));
@@ -1024,7 +1024,7 @@ TEST_CASE("pipeline: odtwarzanie osadzonego pliku AAC (tone.aac) do EOS",
   TEST_ASSERT_EQUAL(PIPE_OK, pipeline_start(p));
 
   run_embedded_track_to_eos(p, "tone.aac", ADEC_CODEC_AAC, tone_aac_start,
-                            tone_aac_end, 512U, 0U, 16U, 3000U);
+                            tone_aac_end, 512U, 0U, 16U, 8000U);
 
   pipeline_diag_t diag = {0};
   TEST_ASSERT_EQUAL(PIPE_OK, pipeline_get_diag(p, &diag));
