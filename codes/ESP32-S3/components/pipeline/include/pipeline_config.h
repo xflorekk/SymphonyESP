@@ -69,7 +69,7 @@
 #define PIPE_CTRL_TASK_PRIO 5
 #endif
 #ifndef PIPE_CTRL_TASK_STACK
-#define PIPE_CTRL_TASK_STACK 4096U
+#define PIPE_CTRL_TASK_STACK 8192U
 #endif
 
 #ifndef PIPE_IN_TASK_CORE
@@ -79,7 +79,7 @@
 #define PIPE_IN_TASK_PRIO 4
 #endif
 #ifndef PIPE_IN_TASK_STACK
-#define PIPE_IN_TASK_STACK 4096U
+#define PIPE_IN_TASK_STACK 8192U
 #endif
 
 #ifndef PIPE_DEC_TASK_CORE
@@ -89,7 +89,7 @@
 #define PIPE_DEC_TASK_PRIO 5
 #endif
 #ifndef PIPE_DEC_TASK_STACK
-#define PIPE_DEC_TASK_STACK 16384U /* Wymagane przez dekoder FLAC */
+#define PIPE_DEC_TASK_STACK 20480U /* Wymagane przez dekoder FLAC */
 #endif
 
 #ifndef PIPE_OUT_TASK_CORE
@@ -99,7 +99,7 @@
 #define PIPE_OUT_TASK_PRIO 6 /* Najwyższy priorytet — tempo DMA I2S */
 #endif
 #ifndef PIPE_OUT_TASK_STACK
-#define PIPE_OUT_TASK_STACK 4096U
+#define PIPE_OUT_TASK_STACK 8192U
 #endif
 
 /* ====================================================================

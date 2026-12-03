@@ -42,6 +42,13 @@ adec_err_t adec_create(const adec_cfg_t *cfg, adec_t *out) {
   }
   *out = NULL;
 
+  static bool s_decoders_registered = false;
+  if (!s_decoders_registered) {
+    esp_audio_dec_register_default();
+    esp_audio_simple_dec_register_default();
+    s_decoders_registered = true;
+  }
+
   int esp_type = adec_to_esp_type(cfg->codec);
   if (esp_type == -1) {
     return ADEC_ERR_NOT_SUPPORTED;
@@ -110,7 +117,7 @@ adec_err_t adec_decode(adec_t dec, const void *in, size_t in_len, bool eos,
   *consumed = 0;
   *produced = 0;
 
-  if (in_len == 0 || out_cap == 0) {
+  if (out_cap == 0 || (in_len == 0 && !eos)) {
     return ADEC_OK;
   }
 
@@ -231,7 +238,7 @@ adec_err_t adec_reset(adec_t dec) {
   }
 
   // esp_audio_simple_dec_reset() nie resetuje stanu es_parser dla nowego pliku,
-  // dlatego zamykamy i otwieramy kontekst na nowo (bez zerowania dec->diag).
+  // dlatego zamykwamy i otwieramy kontekst na nowo (bez zerowania dec->diag).
   if (dec->handle) {
     esp_audio_simple_dec_close(dec->handle);
     dec->handle = NULL;

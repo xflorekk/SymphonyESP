@@ -1,0 +1,16 @@
+idf_component_register(
+    SRCS
+        "pipeline_test.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        unity
+        pipeline
+        heap
+    EMBED_FILES
+        "data/tone.mp3"
+        "data/tone.aac"
+        "data/tone_24b_96k.flac"
+        "data/tone_16b_48k.wav"
+        "data/tone_32b_96k.wav"
+)

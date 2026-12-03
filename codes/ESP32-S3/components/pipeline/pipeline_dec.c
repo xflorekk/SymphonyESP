@@ -23,96 +23,69 @@ void pipe_dec_stop_req(pipeline_t p) {
     return;
   }
   xEventGroupClearBits(p->stage_eg, PIPE_BIT_DEC_RUN);
+  if (p->fmt_ack_sem) {
+    xSemaphoreGive(p->fmt_ack_sem);
+  }
 }
 
 /* ====================================================================
- * 2. Funkcje pomocnicze dekodera (zmiana formatu i domykanie strumienia)
+ * 2. Funkcje pomocnicze dekodera (zmiana formatu i zgłaszanie błędów)
  * ==================================================================== */
 
 /**
- * @brief Obsługuje zdarzenie ADEC_ERR_FORMAT_CHANGED wraz z zachowaniem
- *        pierwszej ramki nowego strumienia już zdekodowanej w first_pcm.
+ * @brief Zleca etapowi OUT rekonfigurację buf_pcm i I2S TX oraz czeka na
+ *        potwierdzenie przed dalszym zapisem do buf_pcm.
  */
-static bool apply_format_change(pipeline_t p, const uint8_t *first_pcm,
-                                size_t first_pcm_bytes) {
+static bool request_format_change(pipeline_t p, const adec_info_t *hint_info,
+                                  const uint8_t *first_pcm,
+                                  size_t first_pcm_bytes) {
   adec_info_t new_info = {0};
-  if (adec_get_info(p->dec, &new_info) != ADEC_OK ||
-      new_info.sample_rate == 0U ||
+  if (hint_info && hint_info->sample_rate > 0U) {
+    new_info = *hint_info;
+  } else if (adec_get_info(p->dec, &new_info) != ADEC_OK) {
+    PIPE_LOGE("Failed to get stream info after format change");
+    return false;
+  }
+
+  if (new_info.sample_rate == 0U ||
       (new_info.channels != 1U && new_info.channels != 2U) ||
       (new_info.bits != 16U && new_info.bits != 24U && new_info.bits != 32U)) {
     PIPE_LOGE("Invalid stream info after format change");
     return false;
   }
 
-  uint8_t container_bytes = (new_info.bits == 16U) ? 2U : 4U;
-  ai2s_audio_cfg_t new_i2s_cfg = {
-      .rate = new_info.sample_rate,
-      .bits = new_info.bits,
-      .mode = new_info.channels,
-      .frame_size = (uint8_t)(container_bytes * new_info.channels),
-  };
-
-  /* 1. Jeśli w buf_pcm są jeszcze stare próbki z poprzedniego utworu,
-   *    czekamy aż etap OUT je opróżni (zabezpieczamy pierwszą ramkę w seam_buf)
-   */
-  uint8_t *saved_frame = NULL;
-  if (first_pcm_bytes > 0U && first_pcm_bytes <= PIPE_SEAM_BUF_BYTES) {
-    memcpy(p->seam_buf, first_pcm, first_pcm_bytes);
-    saved_frame = p->seam_buf;
-  }
-
-  /* 2. Wstrzymujemy etap OUT na czas rekonfiguracji bufora i sprzętu I2S */
-  if (!pipe_out_hold(p, 500U)) {
+  if (first_pcm_bytes > PIPE_MAX_PCM_FRAME_BYTES) {
+    PIPE_LOGE("Initial PCM frame too large (%u B)", (unsigned)first_pcm_bytes);
     return false;
   }
 
-  bool ok = false;
-  do {
-    if (abuf_reinit(p->buf_pcm, new_i2s_cfg.frame_size, p->pcm_buf_bytes) !=
-        ABUF_OK) {
-      PIPE_LOGE("buf_pcm reinit failed (%u Hz, %u ch, %u bit)",
-                (unsigned)new_info.sample_rate, new_info.channels,
-                new_info.bits);
-      break;
-    }
-
-    if (ai2s_disable(p->i2s_tx) != AI2S_OK ||
-        ai2s_reconfig(p->i2s_tx, &new_i2s_cfg) != AI2S_OK ||
-        ai2s_enable(p->i2s_tx) != AI2S_OK) {
-      PIPE_LOGE("ai2s reconfig failed (%u Hz, %u ch, %u bit)",
-                (unsigned)new_info.sample_rate, new_info.channels,
-                new_info.bits);
-      break;
-    }
-
-    /* 3. Zapisujemy pierwszą ramkę nowego formatu od indeksu 0 buf_pcm */
-    if (saved_frame && first_pcm_bytes > 0U) {
-      void *new_wptr = NULL;
-      size_t new_wacq = 0;
-      if (abuf_write_acquire(p->buf_pcm, &new_wptr, first_pcm_bytes,
-                             &new_wacq) != ABUF_OK ||
-          new_wacq < first_pcm_bytes) {
-        PIPE_LOGE("Failed to commit initial frame after buf_pcm reinit");
-        break;
-      }
-      memcpy(new_wptr, saved_frame, first_pcm_bytes);
-      abuf_write_commit(p->buf_pcm, first_pcm_bytes);
-    }
-
-    ok = true;
-  } while (false);
-
-  pipe_out_release(p);
-
-  if (ok && p->on_stage_evt) {
-    pipe_stage_evt_t evt = {
-        .type = PIPE_STAGE_EVT_FORMAT_CHANGED,
-        .info = new_info,
-    };
-    p->on_stage_evt(p, &evt);
+  if (first_pcm && first_pcm_bytes > 0U) {
+    memcpy(p->fmt_pcm_buf, first_pcm, first_pcm_bytes);
   }
 
-  return ok;
+  /* Oczyszczamy ewentualny stary token przed zgłoszeniem nowego żądania */
+  xSemaphoreTake(p->fmt_ack_sem, 0);
+
+  p->pending_fmt_info = new_info;
+  p->pending_fmt_bytes = first_pcm_bytes;
+  p->pending_fmt_ok = false;
+
+  /* Publikujemy żądanie dla pipe_out_task (release gwarantuje widoczność pól)
+   */
+  atomic_store_explicit(&p->fmt_change_pending, true, memory_order_release);
+
+  /* Czekamy, aż pipe_out_task opróżni stary buf_pcm i zrekonfiguruje I2S */
+  while (atomic_load_explicit(&p->fmt_change_pending, memory_order_acquire)) {
+    EventBits_t bits = xEventGroupGetBits(p->stage_eg);
+    if ((bits & PIPE_BIT_DEC_RUN) == 0U || (bits & PIPE_BIT_SHUTDOWN) != 0U) {
+      atomic_store_explicit(&p->fmt_change_pending, false,
+                            memory_order_release);
+      return false;
+    }
+    xSemaphoreTake(p->fmt_ack_sem, pdMS_TO_TICKS(PIPE_WAIT_TIMEOUT_MS));
+  }
+
+  return p->pending_fmt_ok;
 }
 
 static void report_decode_error(pipeline_t p, pipeline_err_t err) {
@@ -128,14 +101,12 @@ static void report_decode_error(pipeline_t p, pipeline_err_t err) {
 }
 
 /* ====================================================================
- * 3. Główna pętla taska DEC (CPU 1, stos 16 KB)
+ * 3. Główna pętla taska DEC (CPU 1, stos 20 KB)
  * ==================================================================== */
 
 void pipe_dec_task(void *arg) {
   pipeline_t p = (pipeline_t)arg;
 
-  /* Stan sklejania pojedynczej ramki rozciętej na granicy pierścienia buf_cmp
-   */
   size_t seam_len = 0;
   size_t seam_off = 0;
 
@@ -158,11 +129,17 @@ void pipe_dec_task(void *arg) {
     }
 
     /* 3. Rezerwacja ciągłego okna wyjściowego w buf_pcm (Bip-Buffer wrap) */
-    abuf_write_wrap(p->buf_pcm, PIPE_MAX_PCM_FRAME_BYTES);
     void *pcm_wptr = NULL;
     size_t pcm_wacq = 0;
     abuf_err_t pcm_err = abuf_write_acquire(
         p->buf_pcm, &pcm_wptr, PIPE_MAX_PCM_FRAME_BYTES, &pcm_wacq);
+
+    if (pcm_err == ABUF_OK && pcm_wacq < PIPE_MAX_PCM_FRAME_BYTES) {
+      if (abuf_write_wrap(p->buf_pcm) == ABUF_OK) {
+        pcm_err = abuf_write_acquire(p->buf_pcm, &pcm_wptr,
+                                     PIPE_MAX_PCM_FRAME_BYTES, &pcm_wacq);
+      }
+    }
 
     if (pcm_err != ABUF_OK || pcm_wacq < PIPE_MAX_PCM_FRAME_BYTES) {
       abuf_wait_space(p->buf_pcm, PIPE_WAIT_TIMEOUT_MS);
@@ -176,7 +153,6 @@ void pipe_dec_task(void *arg) {
     bool using_seam = (seam_len > seam_off);
 
     if (using_seam) {
-      /* Przesuwamy nieskonsumowaną resztę na początek seam_buf i dopełniamy */
       size_t rem = seam_len - seam_off;
       if (seam_off > 0U && rem > 0U) {
         memmove(p->seam_buf, p->seam_buf + seam_off, rem);
@@ -204,22 +180,25 @@ void pipe_dec_task(void *arg) {
       abuf_read_acquire(p->buf_cmp, &rptr, PIPE_SEAM_BUF_BYTES, &racq);
 
       if (racq == 0U) {
-        /* Ponowny odczyt po sprawdzeniu input_eos chroni przed utratą
-         * ostatniej paczki zapisanej tuż przed ustawieniem flagi EOS */
         in_eos = atomic_load(&p->input_eos);
         abuf_read_acquire(p->buf_cmp, &rptr, PIPE_SEAM_BUF_BYTES, &racq);
 
         if (racq == 0U) {
           if (in_eos) {
-            /* Domknięcie resztek z dekodera przy pustym wejściu */
+            uint8_t eos_dummy = 0;
             size_t dummy_cons = 0;
             size_t tail_prod = 0;
+            adec_info_t new_info = {0};
             adec_err_t ferr =
-                adec_decode(p->dec, NULL, 0U, &dummy_cons, (uint8_t *)pcm_wptr,
-                            pcm_wacq, &tail_prod, true);
+                adec_decode(p->dec, &eos_dummy, 0U, true, &dummy_cons, pcm_wptr,
+                            pcm_wacq, &tail_prod, &new_info);
             if (ferr == ADEC_ERR_FORMAT_CHANGED) {
-              if (!apply_format_change(p, (uint8_t *)pcm_wptr, tail_prod)) {
-                report_decode_error(p, PIPE_ERR_FAIL);
+              if (!request_format_change(p, &new_info, (uint8_t *)pcm_wptr,
+                                         tail_prod)) {
+                if ((xEventGroupGetBits(p->stage_eg) & PIPE_BIT_DEC_RUN) !=
+                    0U) {
+                  report_decode_error(p, PIPE_ERR_FAIL);
+                }
                 continue;
               }
             } else if (ferr == ADEC_OK && tail_prod > 0U) {
@@ -243,11 +222,10 @@ void pipe_dec_task(void *arg) {
     /* 5. Dekodowanie paczki */
     size_t consumed = 0;
     size_t produced = 0;
-    adec_err_t derr =
-        adec_decode(p->dec, in_ptr, in_len, &consumed, (uint8_t *)pcm_wptr,
-                    pcm_wacq, &produced, in_eos);
+    adec_info_t new_info = {0};
+    adec_err_t derr = adec_decode(p->dec, in_ptr, in_len, in_eos, &consumed,
+                                  pcm_wptr, pcm_wacq, &produced, &new_info);
 
-    /* Aktualizacja wskaźnika odczytu wejścia */
     if (using_seam) {
       seam_off += consumed;
       if (seam_off >= seam_len) {
@@ -260,9 +238,10 @@ void pipe_dec_task(void *arg) {
 
     /* 6. Obsługa wyniku dekodowania */
     if (derr == ADEC_ERR_FORMAT_CHANGED) {
-      if (!apply_format_change(p, (uint8_t *)pcm_wptr, produced)) {
-        report_decode_error(p, PIPE_ERR_FAIL);
-        continue;
+      if (!request_format_change(p, &new_info, (uint8_t *)pcm_wptr, produced)) {
+        if ((xEventGroupGetBits(p->stage_eg) & PIPE_BIT_DEC_RUN) != 0U) {
+          report_decode_error(p, PIPE_ERR_FAIL);
+        }
       }
       continue;
     }
@@ -272,8 +251,6 @@ void pipe_dec_task(void *arg) {
         abuf_write_commit(p->buf_pcm, produced);
       }
 
-      /* Brak postępu (consumed == 0 && produced == 0): ramka jest niepełna
-       * lub przecięta granicą pierścienia buf_cmp */
       if (consumed == 0U && produced == 0U) {
         if (!using_seam && in_len > 0U && in_len <= PIPE_SEAM_BUF_BYTES) {
           memcpy(p->seam_buf, in_ptr, in_len);
@@ -291,7 +268,6 @@ void pipe_dec_task(void *arg) {
         }
 
         if (in_eos) {
-          /* Niepełne śmieci na samym końcu pliku -> kończymy strumień */
           atomic_store(&p->decode_eos, true);
           xEventGroupClearBits(p->stage_eg, PIPE_BIT_DEC_RUN);
           xEventGroupSetBits(p->stage_eg, PIPE_BIT_DEC_ACK_STOP);
@@ -308,8 +284,6 @@ void pipe_dec_task(void *arg) {
       continue;
     }
 
-    /* Błąd dekodera: jeśli przesunął strumień (consumed > 0), próbujemy dalej
-     * (resynchronizacja MP3/AAC); jeśli stanął w miejscu — błąd krytyczny */
     if (consumed == 0U) {
       PIPE_LOGE("Decoder fatal error: %s", adec_err_to_str(derr));
       report_decode_error(p, PIPE_ERR_FAIL);

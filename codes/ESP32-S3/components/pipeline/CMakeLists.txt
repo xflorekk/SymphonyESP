@@ -9,12 +9,12 @@ idf_component_register(
     PRIV_INCLUDE_DIRS
         "."
     REQUIRES
+        abuf
         adec
         ai2s
         freertos
         esp_common
-    PRIV_REQUIRES
-        abuf
-        heap
         log
+    PRIV_REQUIRES
+        heap
 )

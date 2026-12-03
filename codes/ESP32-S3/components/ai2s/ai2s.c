@@ -236,7 +236,7 @@ ai2s_err_t ai2s_write(ai2s_t i2s, const void *data, size_t len,
   }
 
   esp_err_t err =
-      i2s_channel_write(i2s->handle, data, len, written, portMAX_DELAY);
+      i2s_channel_write(i2s->handle, data, len, written, pdMS_TO_TICKS(1000));
 
   if (err == ESP_OK) {
     i2s->diag.wr_bytes += *written;

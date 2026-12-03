@@ -95,6 +95,13 @@ void pipe_in_task(void *arg) {
       bytes_read = wacq;
     }
 
+    /* Flaga input_eos musi być widoczna przed zatwierdzeniem ostatnich bajtów
+     * (memory_order_release w abuf_write_commit) oraz przed wybudzeniem
+     * konsumenta. */
+    if (eos) {
+      atomic_store(&p->input_eos, true);
+    }
+
     abuf_write_commit(target_buf, bytes_read);
     prebuf_accum += bytes_read;
 
@@ -114,11 +121,14 @@ void pipe_in_task(void *arg) {
       }
     }
 
-    /* 6. Obsługa końca strumienia źródłowego (EOS) */
+    /* 6. Obsługa końca strumienia źródłowego (EOS) lub oddanie CPU dla IDLE0 */
     if (eos) {
-      atomic_store(&p->input_eos, true);
       xEventGroupClearBits(p->stage_eg, PIPE_BIT_IN_RUN);
       xEventGroupSetBits(p->stage_eg, PIPE_BIT_IN_ACK_STOP);
+    } else if (bytes_read == 0U) {
+      vTaskDelay(pdMS_TO_TICKS(PIPE_WAIT_TIMEOUT_MS));
+    } else {
+      vTaskDelay(1);
     }
   }
 
