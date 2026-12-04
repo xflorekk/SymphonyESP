@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "asrc_tcp_test.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        unity
+        asrc
+        pipeline
+        esp_netif
+        lwip
+        heap
+)

@@ -493,6 +493,12 @@ pipeline_err_t pipeline_create(const pipeline_cfg_t *cfg, pipeline_t *out) {
     return PIPE_ERR_INVALID_ARG;
   }
 
+  if (cfg->pcm_buf_bytes < (PIPE_MAX_PCM_FRAME_BYTES * 2U)) {
+    PIPE_LOGE("pcm_buf_bytes (%u) must be >= %u", (unsigned)cfg->pcm_buf_bytes,
+              (unsigned)(PIPE_MAX_PCM_FRAME_BYTES * 2U));
+    return PIPE_ERR_INVALID_ARG;
+  }
+
   bool expected = false;
   if (!atomic_compare_exchange_strong(&s_instance_active, &expected, true)) {
     PIPE_LOGE("Pipeline instance already exists (static task stacks)");

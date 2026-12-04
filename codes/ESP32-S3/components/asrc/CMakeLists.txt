@@ -1,0 +1,9 @@
+idf_component_register(
+    SRCS
+        "asrc_tcp.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        pipeline
+        lwip
+)
