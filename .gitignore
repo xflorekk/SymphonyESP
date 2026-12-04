@@ -56,4 +56,7 @@ Thumbs.db
 Desktop.ini
 
 # data - audio embedded files
-test/data/
+*.mp3
+*.aac
+*.wav
+*.flac
