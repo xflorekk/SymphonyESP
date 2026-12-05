@@ -4,380 +4,496 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * @file asrc_tcp.c
- * @brief Implementacja źródła strumienia audio TCP (SERVER / CLIENT).
- */
-
 #include "asrc_tcp.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <fcntl.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <unistd.h>
 
 static const char *TAG = "ASRC_TCP";
 
-#define ASRC_TCP_DEBUG 1
-#if ASRC_TCP_DEBUG
-#define TCP_LOGI(...) ESP_LOGI(TAG, __VA_ARGS__)
-#define TCP_LOGW(...) ESP_LOGW(TAG, __VA_ARGS__)
-#define TCP_LOGE(...) ESP_LOGE(TAG, __VA_ARGS__)
-#else
-#define TCP_LOGI(...)                                                          \
-  do {                                                                         \
-  } while (0)
-#define TCP_LOGW(...)                                                          \
-  do {                                                                         \
-  } while (0)
-#define TCP_LOGE(...)                                                          \
-  do {                                                                         \
-  } while (0)
-#endif
-
-#define ASRC_TCP_DEFAULT_CONNECT_TIMEOUT_MS 5000U
-#define ASRC_TCP_DEFAULT_RECV_TIMEOUT_MS 200U
+#define ASRC_TCP_CTX_MAGIC 0x54435031UL
 #define ASRC_TCP_MAX_ALIGN_BYTES 16U
 
-struct asrc_tcp_s {
+#ifndef MIN
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#endif
+
+struct asrc_tcp_ctx {
+  uint32_t magic;
   asrc_tcp_cfg_t cfg;
   asrc_tcp_diag_t diag;
-  int listen_fd;
-  int client_fd;
+
+  char host[ASRC_TCP_MAX_HOST_LEN];
+  uint16_t port;
+  uint32_t total_len;
+  uint32_t cur_offset;
+
+  int sock_fd;
+  bool is_open;
+  bool owns_rx_buf;
+  _Atomic bool abort_req;
+
+  uint8_t *rx_buf;
+  size_t rx_buf_cap;
+  size_t rx_buf_pos;
+  size_t rx_buf_len;
+
   uint8_t align_buf[ASRC_TCP_MAX_ALIGN_BYTES];
   size_t align_len;
-  bool initialized;
 };
 
-_Static_assert(sizeof(struct asrc_tcp_s) <= sizeof(asrc_tcp_handle_storage_t),
-               "ASRC_TCP_STORAGE_SIZE too small");
+_Static_assert(sizeof(struct asrc_tcp_ctx) <= sizeof(asrc_tcp_handle_storage_t),
+               "asrc_tcp_handle_storage_t is smaller than struct asrc_tcp_ctx");
 
-/* ====================================================================
- * 1. Funkcje pomocnicze gniazd BSD
- * ==================================================================== */
-
-static void close_fd_safe(int *fd) {
-  if (fd && *fd >= 0) {
-    shutdown(*fd, SHUT_RDWR);
-    close(*fd);
-    *fd = -1;
-  }
+static inline bool is_valid_ctx(const struct asrc_tcp_ctx *s) {
+  return (s != NULL && s->magic == ASRC_TCP_CTX_MAGIC);
 }
 
-static bool validate_cfg(const asrc_tcp_cfg_t *cfg) {
-  if (!cfg) {
-    return false;
+static inline void write_be32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)((v >> 24) & 0xFFU);
+  p[1] = (uint8_t)((v >> 16) & 0xFFU);
+  p[2] = (uint8_t)((v >> 8) & 0xFFU);
+  p[3] = (uint8_t)(v & 0xFFU);
+}
+
+static inline uint32_t read_be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void close_socket_fd(struct asrc_tcp_ctx *s, bool send_bye) {
+  if (s->sock_fd >= 0) {
+    if (send_bye && !atomic_load(&s->abort_req)) {
+      uint8_t bye[ASRC_TCP_REQ_HDR_BYTES];
+      write_be32(&bye[0], ASRC_TCP_REQ_MAGIC);
+      write_be32(&bye[4], s->cur_offset);
+      write_be32(&bye[8], 0U);
+      if (send(s->sock_fd, bye, sizeof(bye), 0) == (ssize_t)sizeof(bye)) {
+        s->diag.tx_bytes += sizeof(bye);
+      }
+      (void)shutdown(s->sock_fd, SHUT_WR);
+    } else {
+      (void)shutdown(s->sock_fd, SHUT_RDWR);
+    }
+    close(s->sock_fd);
+    s->sock_fd = -1;
   }
-  if (cfg->mode != ASRC_TCP_MODE_SERVER && cfg->mode != ASRC_TCP_MODE_CLIENT) {
-    return false;
-  }
-  if (cfg->port == 0U) {
-    return false;
-  }
-  if (cfg->frame_align_bytes > ASRC_TCP_MAX_ALIGN_BYTES) {
-    return false;
-  }
-  if (cfg->mode == ASRC_TCP_MODE_CLIENT) {
-    size_t host_len = strnlen(cfg->host, sizeof(cfg->host));
-    if (host_len == 0U || host_len >= sizeof(cfg->host)) {
+  s->is_open = false;
+  s->diag.is_connected = false;
+}
+
+static bool send_all_poll(struct asrc_tcp_ctx *s, const uint8_t *buf,
+                          size_t len, uint32_t timeout_ms) {
+  size_t sent = 0;
+  int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
+
+  while (sent < len) {
+    if (atomic_load(&s->abort_req)) {
       return false;
     }
+
+    int64_t rem_us = deadline_us - esp_timer_get_time();
+    if (rem_us <= 0) {
+      s->diag.timeout_cnt++;
+      return false;
+    }
+
+    int64_t step_us = (int64_t)s->cfg.poll_step_ms * 1000LL;
+    if (step_us > rem_us) {
+      step_us = rem_us;
+    }
+
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(s->sock_fd, &wfds);
+    struct timeval tv = {
+        .tv_sec = (time_t)(step_us / 1000000LL),
+        .tv_usec = (suseconds_t)(step_us % 1000000LL),
+    };
+
+    int sel = select(s->sock_fd + 1, NULL, &wfds, NULL, &tv);
+    if (sel < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    if (sel == 0) {
+      continue;
+    }
+
+    ssize_t n = send(s->sock_fd, buf + sent, len - sent, 0);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    if (n == 0) {
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    sent += (size_t)n;
   }
+
   return true;
 }
 
-static void apply_cfg_with_defaults(asrc_tcp_cfg_t *dst,
-                                    const asrc_tcp_cfg_t *src) {
-  *dst = *src;
-  if (dst->connect_timeout_ms == 0U) {
-    dst->connect_timeout_ms = ASRC_TCP_DEFAULT_CONNECT_TIMEOUT_MS;
-  }
-  if (dst->recv_timeout_ms == 0U) {
-    dst->recv_timeout_ms = ASRC_TCP_DEFAULT_RECV_TIMEOUT_MS;
-  }
-}
+static bool recv_all_poll(struct asrc_tcp_ctx *s, uint8_t *buf, size_t len,
+                          uint32_t timeout_ms) {
+  size_t got = 0;
+  int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
 
-static bool configure_client_socket(int fd, uint32_t recv_timeout_ms) {
-  int nodelay = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+  while (got < len) {
+    if (atomic_load(&s->abort_req)) {
+      return false;
+    }
 
-  struct timeval tv = {
-      .tv_sec = (time_t)(recv_timeout_ms / 1000U),
-      .tv_usec = (suseconds_t)((recv_timeout_ms % 1000U) * 1000U),
-  };
-  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
-    TCP_LOGE("setsockopt(SO_RCVTIMEO) failed: errno=%d", errno);
-    return false;
+    int64_t rem_us = deadline_us - esp_timer_get_time();
+    if (rem_us <= 0) {
+      s->diag.timeout_cnt++;
+      return false;
+    }
+
+    int64_t step_us = (int64_t)s->cfg.poll_step_ms * 1000LL;
+    if (step_us > rem_us) {
+      step_us = rem_us;
+    }
+
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s->sock_fd, &rfds);
+    struct timeval tv = {
+        .tv_sec = (time_t)(step_us / 1000000LL),
+        .tv_usec = (suseconds_t)(step_us % 1000000LL),
+    };
+
+    int sel = select(s->sock_fd + 1, &rfds, NULL, NULL, &tv);
+    if (sel < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    if (sel == 0) {
+      continue;
+    }
+
+    ssize_t n = recv(s->sock_fd, buf + got, len - got, 0);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    if (n == 0) {
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    got += (size_t)n;
   }
+
   return true;
 }
 
-static bool open_server_socket(struct asrc_tcp_s *s) {
-  int lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-  if (lfd < 0) {
-    TCP_LOGE("socket() failed: errno=%d", errno);
-    return false;
-  }
-
-  int reuse = 1;
-  setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
+static bool connect_with_timeout(struct asrc_tcp_ctx *s) {
   struct sockaddr_in addr = {
       .sin_family = AF_INET,
-      .sin_port = htons(s->cfg.port),
-      .sin_addr.s_addr = htonl(INADDR_ANY),
+      .sin_port = htons(s->port),
   };
 
-  if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    TCP_LOGE("bind(port=%u) failed: errno=%d", (unsigned)s->cfg.port, errno);
-    close_fd_safe(&lfd);
+  if (inet_pton(AF_INET, s->host, &addr.sin_addr) != 1) {
+    struct hostent *he = gethostbyname(s->host);
+    if (he == NULL || he->h_addr_list[0] == NULL) {
+      s->diag.sock_err_cnt++;
+      return false;
+    }
+    memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
+  }
+
+  int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+  if (fd < 0) {
+    s->diag.sock_err_cnt++;
     return false;
   }
 
-  if (listen(lfd, 1) < 0) {
-    TCP_LOGE("listen() failed: errno=%d", errno);
-    close_fd_safe(&lfd);
-    return false;
-  }
+  int nodelay = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-  s->listen_fd = lfd;
-  TCP_LOGI("Listening on TCP port %u (timeout=%u ms)...", (unsigned)s->cfg.port,
-           (unsigned)s->cfg.connect_timeout_ms);
+  int flags = fcntl(fd, F_GETFL, 0);
+  (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-  fd_set rfds;
-  FD_ZERO(&rfds);
-  FD_SET(lfd, &rfds);
-
-  struct timeval tv = {
-      .tv_sec = (time_t)(s->cfg.connect_timeout_ms / 1000U),
-      .tv_usec = (suseconds_t)((s->cfg.connect_timeout_ms % 1000U) * 1000U),
-  };
-
-  int sel = select(lfd + 1, &rfds, NULL, NULL, &tv);
-  if (sel <= 0) {
-    TCP_LOGW("accept() timeout or error on port %u (sel=%d, errno=%d)",
-             (unsigned)s->cfg.port, sel, errno);
-    close_fd_safe(&s->listen_fd);
-    return false;
-  }
-
-  struct sockaddr_in peer_addr = {0};
-  socklen_t peer_len = sizeof(peer_addr);
-  int cfd = accept(lfd, (struct sockaddr *)&peer_addr, &peer_len);
-
-  /* Zamykamy gniazdo nasłuchujące — obsługujemy jednego klienta na strumień */
-  close_fd_safe(&s->listen_fd);
-
-  if (cfd < 0) {
-    TCP_LOGE("accept() failed: errno=%d", errno);
-    return false;
-  }
-
-  if (!configure_client_socket(cfd, s->cfg.recv_timeout_ms)) {
-    close_fd_safe(&cfd);
-    return false;
-  }
-
-  s->client_fd = cfd;
-  TCP_LOGI("Client connected from %s:%u", inet_ntoa(peer_addr.sin_addr),
-           (unsigned)ntohs(peer_addr.sin_port));
-  return true;
-}
-
-static bool open_client_socket(struct asrc_tcp_s *s) {
-  struct addrinfo hints = {
-      .ai_family = AF_INET,
-      .ai_socktype = SOCK_STREAM,
-  };
-  struct addrinfo *res = NULL;
-  char port_str[8];
-  snprintf(port_str, sizeof(port_str), "%u", (unsigned)s->cfg.port);
-
-  int gai_err = getaddrinfo(s->cfg.host, port_str, &hints, &res);
-  if (gai_err != 0 || !res) {
-    TCP_LOGE("getaddrinfo(%s:%s) failed: err=%d", s->cfg.host, port_str,
-             gai_err);
-    return false;
-  }
-
-  int cfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-  if (cfd < 0) {
-    TCP_LOGE("socket() failed: errno=%d", errno);
-    freeaddrinfo(res);
-    return false;
-  }
-
-  /* Nieblokujący connect() z kontrolowanym timeoutem przez select() */
-  int flags = fcntl(cfd, F_GETFL, 0);
-  fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
-
-  int rc = connect(cfd, res->ai_addr, res->ai_addrlen);
-  freeaddrinfo(res);
-
+  int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
   if (rc < 0 && errno != EINPROGRESS) {
-    TCP_LOGE("connect(%s:%u) failed: errno=%d", s->cfg.host,
-             (unsigned)s->cfg.port, errno);
-    close_fd_safe(&cfd);
+    close(fd);
+    s->diag.sock_err_cnt++;
     return false;
   }
 
   if (rc != 0) {
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(cfd, &wfds);
+    int64_t deadline_us =
+        esp_timer_get_time() + ((int64_t)s->cfg.connect_timeout_ms * 1000LL);
+    bool connected = false;
 
-    struct timeval tv = {
-        .tv_sec = (time_t)(s->cfg.connect_timeout_ms / 1000U),
-        .tv_usec = (suseconds_t)((s->cfg.connect_timeout_ms % 1000U) * 1000U),
-    };
+    while (!connected) {
+      if (atomic_load(&s->abort_req)) {
+        close(fd);
+        return false;
+      }
 
-    int sel = select(cfd + 1, NULL, &wfds, NULL, &tv);
-    if (sel <= 0) {
-      TCP_LOGW("connect(%s:%u) timeout (sel=%d)", s->cfg.host,
-               (unsigned)s->cfg.port, sel);
-      close_fd_safe(&cfd);
-      return false;
-    }
+      int64_t rem_us = deadline_us - esp_timer_get_time();
+      if (rem_us <= 0) {
+        close(fd);
+        s->diag.timeout_cnt++;
+        return false;
+      }
 
-    int so_err = 0;
-    socklen_t so_len = sizeof(so_err);
-    if (getsockopt(cfd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0 ||
-        so_err != 0) {
-      TCP_LOGE("connect(%s:%u) SO_ERROR=%d", s->cfg.host, (unsigned)s->cfg.port,
-               so_err);
-      close_fd_safe(&cfd);
-      return false;
+      int64_t step_us = (int64_t)s->cfg.poll_step_ms * 1000LL;
+      if (step_us > rem_us) {
+        step_us = rem_us;
+      }
+
+      fd_set wfds;
+      FD_ZERO(&wfds);
+      FD_SET(fd, &wfds);
+      struct timeval tv = {
+          .tv_sec = (time_t)(step_us / 1000000LL),
+          .tv_usec = (suseconds_t)(step_us % 1000000LL),
+      };
+
+      int sel = select(fd + 1, NULL, &wfds, NULL, &tv);
+      if (sel < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        close(fd);
+        s->diag.sock_err_cnt++;
+        return false;
+      }
+      if (sel == 0) {
+        continue;
+      }
+
+      int so_err = 0;
+      socklen_t so_len = sizeof(so_err);
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0 ||
+          so_err != 0) {
+        close(fd);
+        s->diag.sock_err_cnt++;
+        return false;
+      }
+      connected = true;
     }
   }
 
-  /* Przywracamy tryb blokujący i ustawiamy SO_RCVTIMEO */
-  fcntl(cfd, F_SETFL, flags);
-
-  if (!configure_client_socket(cfd, s->cfg.recv_timeout_ms)) {
-    close_fd_safe(&cfd);
-    return false;
-  }
-
-  s->client_fd = cfd;
-  TCP_LOGI("Connected to TCP server %s:%u", s->cfg.host, (unsigned)s->cfg.port);
+  (void)fcntl(fd, F_SETFL, flags);
+  s->sock_fd = fd;
   return true;
 }
 
-/* ====================================================================
- * 2. Implementacja interfejsu pipeline_src_ops_t
- * ==================================================================== */
+/* ============================================================================
+ * Implementacja interfejsu pipeline_src_ops_t
+ * ============================================================================
+ */
 
 static bool tcp_src_open(void *ctx) {
-  struct asrc_tcp_s *s = (struct asrc_tcp_s *)ctx;
-  if (!s || !s->initialized) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)ctx;
+  if (!is_valid_ctx(s) || s->host[0] == '\0' || s->port == 0U) {
     return false;
   }
 
-  close_fd_safe(&s->client_fd);
-  close_fd_safe(&s->listen_fd);
+  close_socket_fd(s, false);
+  atomic_store(&s->abort_req, false);
+  s->rx_buf_pos = 0;
+  s->rx_buf_len = 0;
   s->align_len = 0;
-  s->diag.is_open = false;
-  s->diag.is_connected = false;
 
-  bool ok = (s->cfg.mode == ASRC_TCP_MODE_SERVER) ? open_server_socket(s)
-                                                  : open_client_socket(s);
-  if (!ok) {
-    s->diag.err_cnt++;
+  if (!connect_with_timeout(s)) {
     return false;
   }
 
-  s->diag.is_open = true;
+  s->is_open = true;
   s->diag.is_connected = true;
+  s->diag.current_offset = s->cur_offset;
+  ESP_LOGI(TAG, "Polaczono z serwerem danych %s:%u (chunk=%lu B, offset=%lu)",
+           s->host, (unsigned)s->port, (unsigned long)s->cfg.chunk_bytes,
+           (unsigned long)s->cur_offset);
   return true;
 }
 
-static bool tcp_src_read(void *ctx, void *dst, size_t max_bytes,
-                         size_t *out_bytes, bool *eos) {
-  struct asrc_tcp_s *s = (struct asrc_tcp_s *)ctx;
-  if (!s || !dst || !out_bytes || !eos || s->client_fd < 0) {
-    return false;
-  }
+static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
+  *out_eos = false;
 
-  *out_bytes = 0;
-  *eos = false;
-  s->diag.recv_calls++;
-
-  if (max_bytes == 0U) {
+  if (s->total_len > 0U && s->cur_offset >= s->total_len) {
+    *out_eos = true;
     return true;
   }
 
-  uint8_t *out_ptr = (uint8_t *)dst;
-  size_t total = 0;
-
-  /* 1. Przepisujemy ewentualny ogon niepełnej ramki z poprzedniego pakietu */
-  if (s->align_len > 0U) {
-    size_t to_copy = (s->align_len <= max_bytes) ? s->align_len : max_bytes;
-    memcpy(out_ptr, s->align_buf, to_copy);
-    if (to_copy < s->align_len) {
-      memmove(s->align_buf, s->align_buf + to_copy, s->align_len - to_copy);
-    }
-    s->align_len -= to_copy;
-    total += to_copy;
-  }
-
-  /* 2. Odbiór nowej paczki z gniazda TCP */
-  if (total < max_bytes) {
-    ssize_t r = recv(s->client_fd, out_ptr + total, max_bytes - total, 0);
-    if (r > 0) {
-      total += (size_t)r;
-      s->diag.rx_bytes += (uint64_t)r;
-    } else if (r == 0) {
-      /* Peer zamknął połączenie (FIN) */
-      *eos = true;
-      s->diag.is_connected = false;
-    } else {
-      int err = errno;
-      if (err == EWOULDBLOCK || err == EAGAIN || err == EINTR) {
-        s->diag.timeout_cnt++;
-      } else {
-        TCP_LOGE("recv() socket error: errno=%d", err);
-        s->diag.err_cnt++;
-        s->diag.is_connected = false;
-        return false;
-      }
+  uint32_t req_len = s->cfg.chunk_bytes;
+  if (s->total_len > 0U) {
+    uint32_t rem = s->total_len - s->cur_offset;
+    if (req_len > rem) {
+      req_len = rem;
     }
   }
 
-  /* 3. Wyrównanie do granicy ramki PCM (jeśli skonfigurowano frame_align_bytes)
-   */
-  size_t align = s->cfg.frame_align_bytes;
-  if (align > 1U && total > 0U) {
-    size_t rem = total % align;
+  uint8_t req_hdr[ASRC_TCP_REQ_HDR_BYTES];
+  write_be32(&req_hdr[0], ASRC_TCP_REQ_MAGIC);
+  write_be32(&req_hdr[4], s->cur_offset);
+  write_be32(&req_hdr[8], req_len);
+
+  int64_t t0_us = esp_timer_get_time();
+  if (!send_all_poll(s, req_hdr, sizeof(req_hdr), s->cfg.chunk_timeout_ms)) {
+    return false;
+  }
+  s->diag.tx_bytes += sizeof(req_hdr);
+  s->diag.chunks_requested++;
+
+  uint8_t resp_hdr[ASRC_TCP_RESP_HDR_BYTES];
+  if (!recv_all_poll(s, resp_hdr, sizeof(resp_hdr), s->cfg.chunk_timeout_ms)) {
+    return false;
+  }
+
+  uint32_t hdr_rtt_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000LL);
+  s->diag.last_rtt_ms = hdr_rtt_ms;
+
+  uint32_t magic = read_be32(&resp_hdr[0]);
+  uint32_t payload_len = read_be32(&resp_hdr[4]);
+
+  if (magic != ASRC_TCP_RESP_MAGIC) {
+    ESP_LOGE(TAG, "Bledny magic odpowiedzi DCHK: 0x%08lX",
+             (unsigned long)magic);
+    s->diag.proto_err_cnt++;
+    return false;
+  }
+
+  if (payload_len == ASRC_TCP_RESP_ERR_LEN) {
+    ESP_LOGE(TAG, "Serwer zglosil blad odczytu dla offset=%lu",
+             (unsigned long)s->cur_offset);
+    s->diag.proto_err_cnt++;
+    return false;
+  }
+
+  if (payload_len > req_len) {
+    ESP_LOGE(TAG, "Serwer wyslal wiecej danych (%lu B) niz zadano (%lu B)",
+             (unsigned long)payload_len, (unsigned long)req_len);
+    s->diag.proto_err_cnt++;
+    return false;
+  }
+
+  if (payload_len == 0U) {
+    *out_eos = true;
+    return true;
+  }
+
+  if (!recv_all_poll(s, s->rx_buf, payload_len, s->cfg.chunk_timeout_ms)) {
+    return false;
+  }
+
+  uint32_t total_rtt_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000LL);
+  if (total_rtt_ms > s->diag.max_rtt_ms) {
+    s->diag.max_rtt_ms = total_rtt_ms;
+  }
+
+  s->cur_offset += payload_len;
+  s->diag.current_offset = s->cur_offset;
+  s->diag.rx_bytes += payload_len;
+  s->diag.chunks_completed++;
+  if (payload_len < req_len) {
+    s->diag.short_chunks++;
+  }
+
+  s->rx_buf_pos = 0;
+  s->rx_buf_len = payload_len;
+  return true;
+}
+
+static bool tcp_src_read(void *ctx, void *dst, size_t max_len, size_t *out_got,
+                         bool *out_eos) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)ctx;
+  uint8_t *out_buf = (uint8_t *)dst;
+
+  if (out_got != NULL) {
+    *out_got = 0;
+  }
+  if (out_eos != NULL) {
+    *out_eos = false;
+  }
+  if (!is_valid_ctx(s) || !s->is_open || out_buf == NULL || out_got == NULL ||
+      out_eos == NULL || max_len == 0U) {
+    return false;
+  }
+
+  size_t align =
+      (s->cfg.frame_align_bytes > 1U) ? s->cfg.frame_align_bytes : 1U;
+  size_t produced = 0;
+  bool hit_eos = false;
+
+  if (s->align_len > 0U && max_len >= s->align_len) {
+    memcpy(out_buf, s->align_buf, s->align_len);
+    produced += s->align_len;
+    s->align_len = 0;
+  }
+
+  while (produced < max_len && !hit_eos) {
+    if (s->rx_buf_pos < s->rx_buf_len) {
+      size_t avail = s->rx_buf_len - s->rx_buf_pos;
+      size_t take = MIN(avail, max_len - produced);
+      memcpy(out_buf + produced, s->rx_buf + s->rx_buf_pos, take);
+      s->rx_buf_pos += take;
+      produced += take;
+      continue;
+    }
+
+    if (produced >= align) {
+      break;
+    }
+
+    if (!fetch_next_chunk(s, &hit_eos)) {
+      close_socket_fd(s, false);
+      return false;
+    }
+  }
+
+  if (align > 1U) {
+    size_t rem = produced % align;
     if (rem > 0U) {
-      if (*eos) {
-        TCP_LOGW("Dropping %u trailing unaligned PCM bytes at EOS",
-                 (unsigned)rem);
-        total -= rem;
-      } else if (s->align_len + rem <= sizeof(s->align_buf)) {
-        memcpy(s->align_buf + s->align_len, out_ptr + (total - rem), rem);
-        s->align_len += rem;
-        total -= rem;
+      if (!hit_eos && rem <= sizeof(s->align_buf)) {
+        memcpy(s->align_buf, out_buf + (produced - rem), rem);
+        s->align_len = rem;
       }
+      produced -= rem;
     }
   }
 
-  *out_bytes = total;
+  *out_got = produced;
+  *out_eos = hit_eos;
   return true;
 }
 
 static void tcp_src_close(void *ctx) {
-  struct asrc_tcp_s *s = (struct asrc_tcp_s *)ctx;
-  if (!s) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)ctx;
+  if (!is_valid_ctx(s)) {
     return;
   }
-  close_fd_safe(&s->client_fd);
-  close_fd_safe(&s->listen_fd);
-  s->align_len = 0;
-  s->diag.is_open = false;
-  s->diag.is_connected = false;
+  close_socket_fd(s, true);
 }
 
 static const pipeline_src_ops_t s_tcp_src_ops = {
@@ -386,102 +502,208 @@ static const pipeline_src_ops_t s_tcp_src_ops = {
     .close = tcp_src_close,
 };
 
-/* ====================================================================
- * 3. Publiczne API cyklu życia, konfiguracji i diagnostyki
- * ==================================================================== */
+/* ============================================================================
+ * Publiczne API komponentu asrc_tcp
+ * ============================================================================
+ */
 
 asrc_tcp_err_t asrc_tcp_init(asrc_tcp_handle_storage_t *storage,
-                             const asrc_tcp_cfg_t *cfg, asrc_tcp_t *out) {
-  if (!storage || !validate_cfg(cfg) || !out) {
-    return ASRC_TCP_ERR_INVALID_ARG;
+                             const asrc_tcp_cfg_t *cfg, asrc_tcp_t *out_src) {
+  if (storage == NULL || out_src == NULL) {
+    return ASRC_TCP_ERR_ARG;
   }
 
-  memset(storage, 0, sizeof(*storage));
-  struct asrc_tcp_s *s = (struct asrc_tcp_s *)storage;
-  apply_cfg_with_defaults(&s->cfg, cfg);
-  s->listen_fd = -1;
-  s->client_fd = -1;
-  s->align_len = 0;
-  s->initialized = true;
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)storage;
+  memset(s, 0, sizeof(*s));
+  s->sock_fd = -1;
+  atomic_init(&s->abort_req, false);
 
-  *out = s;
+  asrc_tcp_cfg_t eff = {0};
+  if (cfg != NULL) {
+    eff = *cfg;
+  }
+  if (eff.chunk_bytes == 0U) {
+    eff.chunk_bytes = ASRC_TCP_DEFAULT_CHUNK_BYTES;
+  }
+  if (eff.chunk_bytes < ASRC_TCP_MIN_CHUNK_BYTES ||
+      eff.chunk_bytes > ASRC_TCP_MAX_CHUNK_BYTES) {
+    return ASRC_TCP_ERR_ARG;
+  }
+  if (eff.connect_timeout_ms == 0U) {
+    eff.connect_timeout_ms = ASRC_TCP_DEFAULT_CONN_TMO_MS;
+  }
+  if (eff.chunk_timeout_ms == 0U) {
+    eff.chunk_timeout_ms = ASRC_TCP_DEFAULT_RESP_TMO_MS;
+  }
+  if (eff.poll_step_ms == 0U) {
+    eff.poll_step_ms = ASRC_TCP_DEFAULT_POLL_MS;
+  }
+  if (eff.frame_align_bytes == 0U) {
+    eff.frame_align_bytes = 1U;
+  }
+  if (eff.frame_align_bytes > ASRC_TCP_MAX_ALIGN_BYTES) {
+    return ASRC_TCP_ERR_ARG;
+  }
+
+  if (eff.host != NULL && eff.host[0] != '\0') {
+    if (strlen(eff.host) >= sizeof(s->host) || eff.port == 0U) {
+      return ASRC_TCP_ERR_ARG;
+    }
+    strcpy(s->host, eff.host);
+    s->port = eff.port;
+  }
+
+  uint8_t *buf = eff.chunk_buf;
+  bool owns_buf = false;
+  if (buf == NULL) {
+    buf = (uint8_t *)heap_caps_malloc(eff.chunk_bytes,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+      buf = (uint8_t *)malloc(eff.chunk_bytes);
+    }
+    if (buf == NULL) {
+      return ASRC_TCP_ERR_NO_MEM;
+    }
+    owns_buf = true;
+  }
+
+  s->cfg = eff;
+  s->rx_buf = buf;
+  s->rx_buf_cap = eff.chunk_bytes;
+  s->owns_rx_buf = owns_buf;
+  s->magic = ASRC_TCP_CTX_MAGIC;
+  *out_src = s;
   return ASRC_TCP_OK;
 }
 
-asrc_tcp_err_t asrc_tcp_destroy(asrc_tcp_t src) {
-  if (!src) {
-    return ASRC_TCP_ERR_INVALID_ARG;
+void asrc_tcp_deinit(asrc_tcp_t src) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s)) {
+    return;
   }
-  tcp_src_close(src);
-  memset(src, 0, sizeof(struct asrc_tcp_s));
-  src->listen_fd = -1;
-  src->client_fd = -1;
-  return ASRC_TCP_OK;
+
+  close_socket_fd(s, false);
+  if (s->owns_rx_buf && s->rx_buf != NULL) {
+    heap_caps_free(s->rx_buf);
+  }
+  s->rx_buf = NULL;
+  s->owns_rx_buf = false;
+  s->magic = 0;
 }
 
-asrc_tcp_err_t asrc_tcp_reconfig(asrc_tcp_t src, const asrc_tcp_cfg_t *cfg) {
-  if (!src || !src->initialized || !validate_cfg(cfg)) {
-    return ASRC_TCP_ERR_INVALID_ARG;
+asrc_tcp_err_t asrc_tcp_set_target(asrc_tcp_t src, const char *host,
+                                   uint16_t port, uint32_t total_bytes,
+                                   uint32_t start_offset) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s) || host == NULL || host[0] == '\0' || port == 0U) {
+    return ASRC_TCP_ERR_ARG;
   }
-  if (src->diag.is_open) {
+  if (s->is_open) {
     return ASRC_TCP_ERR_STATE;
   }
-  apply_cfg_with_defaults(&src->cfg, cfg);
-  src->align_len = 0;
+  if (strlen(host) >= sizeof(s->host)) {
+    return ASRC_TCP_ERR_ARG;
+  }
+  if (total_bytes > 0U && start_offset >= total_bytes) {
+    return ASRC_TCP_ERR_ARG;
+  }
+
+  atomic_store(&s->abort_req, false);
+  strcpy(s->host, host);
+  s->port = port;
+  s->total_len = total_bytes;
+  s->cur_offset = start_offset;
+  s->diag.current_offset = start_offset;
+  s->rx_buf_pos = 0;
+  s->rx_buf_len = 0;
+  s->align_len = 0;
   return ASRC_TCP_OK;
+}
+
+asrc_tcp_err_t asrc_tcp_seek(asrc_tcp_t src, uint32_t byte_offset) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s)) {
+    return ASRC_TCP_ERR_ARG;
+  }
+  if (s->total_len > 0U && byte_offset >= s->total_len) {
+    return ASRC_TCP_ERR_ARG;
+  }
+
+  s->cur_offset = byte_offset;
+  s->diag.current_offset = byte_offset;
+  s->rx_buf_pos = 0;
+  s->rx_buf_len = 0;
+  s->align_len = 0;
+  return ASRC_TCP_OK;
+}
+
+void asrc_tcp_abort(asrc_tcp_t src) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s)) {
+    return;
+  }
+  atomic_store(&s->abort_req, true);
+}
+
+void asrc_tcp_clear_abort(asrc_tcp_t src) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s)) {
+    return;
+  }
+  atomic_store(&s->abort_req, false);
 }
 
 const pipeline_src_ops_t *asrc_tcp_get_ops(void) { return &s_tcp_src_ops; }
 
-asrc_tcp_err_t asrc_tcp_fill_compressed_cfg(asrc_tcp_t src, const char *name,
-                                            adec_codec_t codec,
-                                            pipeline_src_cfg_t *out_src_cfg) {
-  if (!src || !src->initialized || !out_src_cfg) {
-    return ASRC_TCP_ERR_INVALID_ARG;
+asrc_tcp_diag_t asrc_tcp_get_diag(asrc_tcp_t src) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s)) {
+    asrc_tcp_diag_t empty = {0};
+    return empty;
   }
-  memset(out_src_cfg, 0, sizeof(*out_src_cfg));
-  out_src_cfg->name = name ? name : "tcp_stream";
-  out_src_cfg->ops = &s_tcp_src_ops;
-  out_src_cfg->ctx = src;
-  out_src_cfg->is_raw_pcm = false;
-  out_src_cfg->codec = codec;
-  return ASRC_TCP_OK;
+  return s->diag;
+}
+
+void asrc_tcp_reset_diag(asrc_tcp_t src) {
+  struct asrc_tcp_ctx *s = (struct asrc_tcp_ctx *)src;
+  if (!is_valid_ctx(s)) {
+    return;
+  }
+  bool was_conn = s->diag.is_connected;
+  uint32_t cur_off = s->cur_offset;
+  memset(&s->diag, 0, sizeof(s->diag));
+  s->diag.is_connected = was_conn;
+  s->diag.current_offset = cur_off;
 }
 
 asrc_tcp_err_t asrc_tcp_fill_raw_pcm_cfg(asrc_tcp_t src, const char *name,
                                          const ai2s_audio_cfg_t *pcm_cfg,
-                                         pipeline_src_cfg_t *out_src_cfg) {
-  if (!src || !src->initialized || !pcm_cfg || !out_src_cfg) {
-    return ASRC_TCP_ERR_INVALID_ARG;
+                                         pipeline_src_cfg_t *out_cfg) {
+  if (!is_valid_ctx(src) || pcm_cfg == NULL || out_cfg == NULL) {
+    return ASRC_TCP_ERR_ARG;
   }
-  if (pcm_cfg->rate == 0U || pcm_cfg->frame_size == 0U) {
-    return ASRC_TCP_ERR_INVALID_ARG;
-  }
-  memset(out_src_cfg, 0, sizeof(*out_src_cfg));
-  out_src_cfg->name = name ? name : "tcp_raw_pcm";
-  out_src_cfg->ops = &s_tcp_src_ops;
-  out_src_cfg->ctx = src;
-  out_src_cfg->is_raw_pcm = true;
-  out_src_cfg->pcm_cfg = *pcm_cfg;
+
+  memset(out_cfg, 0, sizeof(*out_cfg));
+  out_cfg->name = (name != NULL) ? name : "tcp_raw_pcm";
+  out_cfg->ops = &s_tcp_src_ops;
+  out_cfg->ctx = src;
+  out_cfg->is_raw_pcm = true;
+  out_cfg->pcm_cfg = *pcm_cfg;
   return ASRC_TCP_OK;
 }
 
-asrc_tcp_diag_t asrc_tcp_get_diag(asrc_tcp_t src) {
-  asrc_tcp_diag_t empty = {0};
-  if (!src) {
-    return empty;
+asrc_tcp_err_t asrc_tcp_fill_compressed_cfg(asrc_tcp_t src, const char *name,
+                                            adec_codec_t codec,
+                                            pipeline_src_cfg_t *out_cfg) {
+  if (!is_valid_ctx(src) || out_cfg == NULL) {
+    return ASRC_TCP_ERR_ARG;
   }
-  return src->diag;
-}
 
-asrc_tcp_err_t asrc_tcp_reset_diag(asrc_tcp_t src) {
-  if (!src) {
-    return ASRC_TCP_ERR_INVALID_ARG;
-  }
-  bool was_open = src->diag.is_open;
-  bool was_conn = src->diag.is_connected;
-  memset(&src->diag, 0, sizeof(src->diag));
-  src->diag.is_open = was_open;
-  src->diag.is_connected = was_conn;
+  memset(out_cfg, 0, sizeof(*out_cfg));
+  out_cfg->name = (name != NULL) ? name : "tcp_compressed";
+  out_cfg->ops = &s_tcp_src_ops;
+  out_cfg->ctx = src;
+  out_cfg->is_raw_pcm = false;
+  out_cfg->codec = codec;
   return ASRC_TCP_OK;
 }

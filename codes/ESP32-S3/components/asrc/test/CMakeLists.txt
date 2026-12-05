@@ -7,7 +7,11 @@ idf_component_register(
         unity
         asrc
         pipeline
-        esp_netif
+        adec
+        ai2s
         lwip
+        esp_netif
+        esp_event
+        esp_timer
         heap
 )

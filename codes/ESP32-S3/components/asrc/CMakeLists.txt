@@ -6,4 +6,6 @@ idf_component_register(
     REQUIRES
         pipeline
         lwip
+        esp_timer
+        unity
 )
