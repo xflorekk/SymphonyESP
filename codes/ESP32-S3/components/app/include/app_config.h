@@ -18,7 +18,9 @@
 
 /* ---- Logi ---- */
 #if APP_PLATFORM_ESP
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+
 #define APP_LOG_TAG "app"
 #define APP_LOGE(fmt, ...) ESP_LOGE(APP_LOG_TAG, fmt, ##__VA_ARGS__)
 #define APP_LOGW(fmt, ...) ESP_LOGW(APP_LOG_TAG, fmt, ##__VA_ARGS__)
