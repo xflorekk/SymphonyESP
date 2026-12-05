@@ -30,7 +30,7 @@ static const char *TAG = "DIAG_TEST";
 /* === Dane Wi-Fi oraz adres serwera PC === */
 #define WIFI_SSID "fiberway.pl_6c"
 #define WIFI_PASS "28567911"
-#define PC_SERVER_IP "10.0.1.21"
+#define PC_SERVER_IP "10.0.1.128"
 #define PC_SERVER_PORT 9000
 
 /* === Konfiguracja sprzętowa wyjścia I2S DAC === */
