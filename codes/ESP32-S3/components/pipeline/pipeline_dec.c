@@ -32,10 +32,6 @@ void pipe_dec_stop_req(pipeline_t p) {
  * 2. Funkcje pomocnicze dekodera (zmiana formatu i zgłaszanie błędów)
  * ==================================================================== */
 
-/**
- * @brief Zleca etapowi OUT rekonfigurację buf_pcm i I2S TX oraz czeka na
- *        potwierdzenie przed dalszym zapisem do buf_pcm.
- */
 static bool request_format_change(pipeline_t p, const adec_info_t *hint_info,
                                   const uint8_t *first_pcm,
                                   size_t first_pcm_bytes) {
@@ -63,18 +59,14 @@ static bool request_format_change(pipeline_t p, const adec_info_t *hint_info,
     memcpy(p->fmt_pcm_buf, first_pcm, first_pcm_bytes);
   }
 
-  /* Oczyszczamy ewentualny stary token przed zgłoszeniem nowego żądania */
   xSemaphoreTake(p->fmt_ack_sem, 0);
 
   p->pending_fmt_info = new_info;
   p->pending_fmt_bytes = first_pcm_bytes;
   p->pending_fmt_ok = false;
 
-  /* Publikujemy żądanie dla pipe_out_task (release gwarantuje widoczność pól)
-   */
   atomic_store_explicit(&p->fmt_change_pending, true, memory_order_release);
 
-  /* Czekamy, aż pipe_out_task opróżni stary buf_pcm i zrekonfiguruje I2S */
   while (atomic_load_explicit(&p->fmt_change_pending, memory_order_acquire)) {
     EventBits_t bits = xEventGroupGetBits(p->stage_eg);
     if ((bits & PIPE_BIT_DEC_RUN) == 0U || (bits & PIPE_BIT_SHUTDOWN) != 0U) {
@@ -148,6 +140,8 @@ void pipe_dec_task(void *arg) {
       if (pcm_err == ABUF_OK && pcm_wacq > 0U) {
         abuf_write_commit(p->buf_pcm, 0U);
       }
+      /* 2 surowe ticki gwarantują blokadę wątku także przy FREERTOS_HZ=100 */
+      vTaskDelay(2);
       abuf_wait_space(p->buf_pcm, PIPE_WAIT_TIMEOUT_MS);
       continue;
     }
@@ -292,6 +286,7 @@ void pipe_dec_task(void *arg) {
     abuf_write_commit(p->buf_pcm, 0U);
 
     if (derr == ADEC_ERR_NO_SPACE) {
+      vTaskDelay(2);
       abuf_wait_space(p->buf_pcm, PIPE_WAIT_TIMEOUT_MS);
       continue;
     }

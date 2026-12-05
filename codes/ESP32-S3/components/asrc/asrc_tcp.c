@@ -19,7 +19,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
+#include <sys/poll.h>
 #include <unistd.h>
 
 static const char *TAG = "ASRC_TCP";
@@ -95,8 +95,9 @@ static void close_socket_fd(struct asrc_tcp_ctx *s, bool send_bye) {
   s->diag.is_connected = false;
 }
 
-static bool send_all_poll(struct asrc_tcp_ctx *s, const uint8_t *buf,
-                          size_t len, uint32_t timeout_ms) {
+/* Blokujący send() z oddawaniem CPU przy EAGAIN/EWOULDBLOCK */
+static bool send_all_blocking(struct asrc_tcp_ctx *s, const uint8_t *buf,
+                              size_t len, uint32_t timeout_ms) {
   size_t sent = 0;
   int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
 
@@ -104,41 +105,18 @@ static bool send_all_poll(struct asrc_tcp_ctx *s, const uint8_t *buf,
     if (atomic_load(&s->abort_req)) {
       return false;
     }
-
-    int64_t rem_us = deadline_us - esp_timer_get_time();
-    if (rem_us <= 0) {
+    if (esp_timer_get_time() >= deadline_us) {
       s->diag.timeout_cnt++;
       return false;
     }
 
-    int64_t step_us = (int64_t)s->cfg.poll_step_ms * 1000LL;
-    if (step_us > rem_us) {
-      step_us = rem_us;
-    }
-
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(s->sock_fd, &wfds);
-    struct timeval tv = {
-        .tv_sec = (time_t)(step_us / 1000000LL),
-        .tv_usec = (suseconds_t)(step_us % 1000000LL),
-    };
-
-    int sel = select(s->sock_fd + 1, NULL, &wfds, NULL, &tv);
-    if (sel < 0) {
+    ssize_t n = send(s->sock_fd, buf + sent, len - sent, 0);
+    if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
-      s->diag.sock_err_cnt++;
-      return false;
-    }
-    if (sel == 0) {
-      continue;
-    }
-
-    ssize_t n = send(s->sock_fd, buf + sent, len - sent, 0);
-    if (n < 0) {
-      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        vTaskDelay(1);
         continue;
       }
       s->diag.sock_err_cnt++;
@@ -154,8 +132,9 @@ static bool send_all_poll(struct asrc_tcp_ctx *s, const uint8_t *buf,
   return true;
 }
 
-static bool recv_all_poll(struct asrc_tcp_ctx *s, uint8_t *buf, size_t len,
-                          uint32_t timeout_ms) {
+/* Blokujący recv() z oddawaniem CPU przy EAGAIN/EWOULDBLOCK */
+static bool recv_all_blocking(struct asrc_tcp_ctx *s, uint8_t *buf, size_t len,
+                              uint32_t timeout_ms) {
   size_t got = 0;
   int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
 
@@ -163,41 +142,18 @@ static bool recv_all_poll(struct asrc_tcp_ctx *s, uint8_t *buf, size_t len,
     if (atomic_load(&s->abort_req)) {
       return false;
     }
-
-    int64_t rem_us = deadline_us - esp_timer_get_time();
-    if (rem_us <= 0) {
+    if (esp_timer_get_time() >= deadline_us) {
       s->diag.timeout_cnt++;
       return false;
     }
 
-    int64_t step_us = (int64_t)s->cfg.poll_step_ms * 1000LL;
-    if (step_us > rem_us) {
-      step_us = rem_us;
-    }
-
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(s->sock_fd, &rfds);
-    struct timeval tv = {
-        .tv_sec = (time_t)(step_us / 1000000LL),
-        .tv_usec = (suseconds_t)(step_us % 1000000LL),
-    };
-
-    int sel = select(s->sock_fd + 1, &rfds, NULL, NULL, &tv);
-    if (sel < 0) {
+    ssize_t n = recv(s->sock_fd, buf + got, len - got, 0);
+    if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
-      s->diag.sock_err_cnt++;
-      return false;
-    }
-    if (sel == 0) {
-      continue;
-    }
-
-    ssize_t n = recv(s->sock_fd, buf + got, len - got, 0);
-    if (n < 0) {
-      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        vTaskDelay(1);
         continue;
       }
       s->diag.sock_err_cnt++;
@@ -265,21 +221,26 @@ static bool connect_with_timeout(struct asrc_tcp_ctx *s) {
         return false;
       }
 
-      int64_t step_us = (int64_t)s->cfg.poll_step_ms * 1000LL;
-      if (step_us > rem_us) {
-        step_us = rem_us;
+      int step_ms = (int)s->cfg.poll_step_ms;
+      if (step_ms < (int)portTICK_PERIOD_MS) {
+        step_ms = (int)portTICK_PERIOD_MS;
+      }
+      int rem_ms = (int)(rem_us / 1000LL);
+      if (rem_ms < 1) {
+        rem_ms = 1;
+      }
+      if (step_ms > rem_ms) {
+        step_ms = rem_ms;
       }
 
-      fd_set wfds;
-      FD_ZERO(&wfds);
-      FD_SET(fd, &wfds);
-      struct timeval tv = {
-          .tv_sec = (time_t)(step_us / 1000000LL),
-          .tv_usec = (suseconds_t)(step_us % 1000000LL),
+      struct pollfd pfd = {
+          .fd = fd,
+          .events = POLLOUT,
+          .revents = 0,
       };
 
-      int sel = select(fd + 1, NULL, &wfds, NULL, &tv);
-      if (sel < 0) {
+      int prc = poll(&pfd, 1, step_ms);
+      if (prc < 0) {
         if (errno == EINTR) {
           continue;
         }
@@ -287,7 +248,7 @@ static bool connect_with_timeout(struct asrc_tcp_ctx *s) {
         s->diag.sock_err_cnt++;
         return false;
       }
-      if (sel == 0) {
+      if (prc == 0) {
         continue;
       }
 
@@ -303,7 +264,19 @@ static bool connect_with_timeout(struct asrc_tcp_ctx *s) {
     }
   }
 
+  /* Powrót do trybu blokującego + timeout >= 1 tick FreeRTOS */
   (void)fcntl(fd, F_SETFL, flags);
+  uint32_t step_ms = s->cfg.poll_step_ms;
+  if (step_ms < (uint32_t)portTICK_PERIOD_MS) {
+    step_ms = (uint32_t)portTICK_PERIOD_MS;
+  }
+  struct timeval step_tv = {
+      .tv_sec = (time_t)(step_ms / 1000U),
+      .tv_usec = (suseconds_t)((step_ms % 1000U) * 1000U),
+  };
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &step_tv, sizeof(step_tv));
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &step_tv, sizeof(step_tv));
+
   s->sock_fd = fd;
   return true;
 }
@@ -360,14 +333,16 @@ static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
   write_be32(&req_hdr[8], req_len);
 
   int64_t t0_us = esp_timer_get_time();
-  if (!send_all_poll(s, req_hdr, sizeof(req_hdr), s->cfg.chunk_timeout_ms)) {
+  if (!send_all_blocking(s, req_hdr, sizeof(req_hdr),
+                         s->cfg.chunk_timeout_ms)) {
     return false;
   }
   s->diag.tx_bytes += sizeof(req_hdr);
   s->diag.chunks_requested++;
 
   uint8_t resp_hdr[ASRC_TCP_RESP_HDR_BYTES];
-  if (!recv_all_poll(s, resp_hdr, sizeof(resp_hdr), s->cfg.chunk_timeout_ms)) {
+  if (!recv_all_blocking(s, resp_hdr, sizeof(resp_hdr),
+                         s->cfg.chunk_timeout_ms)) {
     return false;
   }
 
@@ -403,11 +378,12 @@ static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
     return true;
   }
 
-  if (!recv_all_poll(s, s->rx_buf, payload_len, s->cfg.chunk_timeout_ms)) {
+  if (!recv_all_blocking(s, s->rx_buf, payload_len, s->cfg.chunk_timeout_ms)) {
     return false;
   }
 
   uint32_t total_rtt_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000LL);
+  s->diag.last_rtt_ms = total_rtt_ms;
   if (total_rtt_ms > s->diag.max_rtt_ms) {
     s->diag.max_rtt_ms = total_rtt_ms;
   }
