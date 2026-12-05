@@ -5,6 +5,8 @@
 #ifndef APP_CMD_H
 #define APP_CMD_H
 
+#include "app_config.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,6 +14,12 @@ extern "C" {
 #include "pipeline.h"
 #include <stddef.h>
 #include <stdint.h>
+
+/* ---- Limity pól (jedno miejsce, wszędzie reużywane) ---- */
+#define APP_HOST_MAX_LEN 64
+#define APP_URL_MAX_LEN 256
+#define APP_SSID_MAX_LEN 32
+#define APP_PASS_MAX_LEN 64
 
 typedef enum {
   APP_ORIGIN_SRV = 0,
@@ -36,8 +44,6 @@ typedef enum {
  * @note Used by app.h/.c app_proto.h/.c
  */
 typedef enum {
-  APP_CMD_OK = 0,
-  //
   APP_CMD_PLAY_TCPSTREAM,
   APP_CMD_PLAY_NETRADIO,
   APP_CMD_PLAY_I2SRX,
@@ -50,6 +56,7 @@ typedef enum {
   APP_CMD_SET_VOLUME,
   //
   APP_CMD_GET_STATUS,
+  APP_CMD_GET_DIAG,
 } app_cmd_id_t;
 
 typedef struct {
@@ -68,12 +75,15 @@ typedef struct {
       adec_codec_t codec; // info o codecu daje kto? wyciągamy z icy?
     } radio;
     struct {
+      ai2s_audio_cfg_t cfg;
+    } i2srx;
+    struct {
       uint8_t percent;
     } volume;
     struct {
       char ssid[APP_SSID_MAX_LEN];
       char pass[APP_PASS_MAX_LEN];
-    }
+    } wifi;
   } args;
 } app_cmd_t;
 

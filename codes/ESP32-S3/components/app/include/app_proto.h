@@ -31,7 +31,7 @@ typedef enum {
  * @param[in]  line       Bufor z linią (NUL-terminowany lub nie; patrz len).
  * @param[in]  len        Długość linii bez '\n'.
  * @param[in]  origin     Źródło komendy (SRV / UART / INTERNAL).
- * @param[in]  client_id  fd klienta TCP (SRV) lub -1 (UART/INTERNAL).
+ * @param[in]  client_fd  fd klienta TCP (SRV) lub -1 (UART/INTERNAL).
  * @param[out] out        Wypełniona komenda (id, origin, client_id, req_id,
  *                        args). Nie może być NULL.
  *
@@ -41,7 +41,7 @@ typedef enum {
  *       app_proto_serialize_err(NULL, err, ...) – APP nie jest angażowany.
  */
 app_proto_err_t app_proto_parse_line(const char *line, size_t len,
-                                     app_origin_t origin, int client_id,
+                                     app_origin_t origin, int client_fd,
                                      app_cmd_t *out);
 
 /**
@@ -62,14 +62,12 @@ int app_proto_serialize_err(const app_cmd_t *cmd, app_proto_err_t err,
 /**
  * @brief Serializuje zdarzenie (broadcast do klientów).
  */
-app_proto_err_t app_proto_serialize_evt(const app_evt_t *evt, char *out,
-                                        size_t out_cap);
+int app_proto_serialize_evt(const app_evt_t *evt, char *out, size_t out_cap);
 
 /**
  * @brief Serializuje snapshot telemetrii (odpowiedź na GET_DIAG).
  */
-app_proto_err_t app_proto_serialize_data(const app_data_t *data, char *out,
-                                         size_t out_cap);
+int app_proto_serialize_data(const app_data_t *data, char *out, size_t out_cap);
 
 const char *app_proto_err_to_str(app_proto_err_t err);
 

@@ -9,4 +9,5 @@ idf_component_register(
         pipeline
         nvs_flash
         esp_timer
+        app
 )
