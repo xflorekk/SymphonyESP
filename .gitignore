@@ -29,6 +29,7 @@ build.ninja
 .vscode/
 .clangd/
 *.code-workspace
+.clangd
 
 # Python
 __pycache__/
