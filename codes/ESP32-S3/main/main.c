@@ -1,47 +1,51 @@
 #include "app.h"
 #include "app_config.h"
-#include "app_proto.h"
-#include <stdio.h>
-#include <string.h>
+#include "ctrl_srv.h"
+#include "wifi.h"
+#include <nvs_flash.h>
+
+const char *TAG = "main";
+static app_handle_storage_t app_storage;
+static wifi_handle_storage_t wifi_storage;
+static ctrl_srv_handle_storage_t ctrl_srv_storage;
 
 void app_main(void) {
-  app_cfg_t cfg = {
-      .cmd_queue_len = 8,
-      .evt_queue_len = 8,
-      .task_stack = 4096,
-      .task_prio = 5,
-      .task_core = 0,
-  };
+  ESP_ERROR_CHECK(nvs_flash_init());
+
+  // 1. Inicjalizacja APP (bez uchwytów na razie)
   app_t app = NULL;
-  if (app_create(&cfg, &app) != APP_OK) {
-    printf("Failed to create APP\n");
+  app_cfg_t app_cfg = {.task_prio = 5, .task_core = 0};
+  if (app_create(&app_storage, &app_cfg, &app) != APP_OK)
     return;
-  }
 
-  // Test 1: Wysyłamy komendę przez API (symulacja ctrl_uart/ctrl_srv)
-  const char *json = "{\"id\": 100, \"cmd\": \"status\"}";
-  app_cmd_t cmd;
-  if (app_proto_parse_line(json, strlen(json), APP_ORIGIN_SRV, 5, &cmd) ==
-      APP_PROTO_OK) {
-    app_send_cmd(app, &cmd, 100);
-  }
+  // 2. Inicjalizacja WiFi (przekazujemy APP jako kontekst!)
+  wifi_t wifi = NULL;
+  wifi_cfg_t wifi_cfg = {
+      .ssid = "SSID",
+      .password = "PASS",
+      .on_event = app_handle_wifi_event, // <-- FUNKCJA Z APP.C
+      .user_ctx = app,                   // <-- Przekazujemy app_t
+      .auto_reconnect = true,
+      .max_retry = 10,
+      .mode = WIFI_MODE_STA,
+      .ps = WIFI_PS_NONE,
+  };
+  wifi_init(&wifi_storage, &wifi_cfg, &wifi);
 
-  // Test 2: Wysyłamy komendę bezpośrednio do kolejki (symulacja ctrl_srv)
-  const char *json2 = "{\"id\": 101, \"cmd\": \"play_tcp\", \"host\": "
-                      "\"1.1.1.1\", \"port\": 80}";
-  app_cmd_t cmd2;
-  if (app_proto_parse_line(json2, strlen(json2), APP_ORIGIN_UART, -1, &cmd2) ==
-      APP_PROTO_OK) {
-    xQueueSend(app_get_cmd_queue(app), &cmd2, 100);
-  }
+  // 3. Inicjalizacja CtrlSrv (przekazujemy APP jako kontekst!)
+  ctrl_srv_t ctrl_srv = NULL;
+  ctrl_srv_cfg_t ctrl_srv_cfg = {
+      .port = 9001,
+      .max_clients = 5,
+      .on_cmd = app_handle_srv_cmd, // <-- FUNKCJA Z APP.C
+      .idle_timeout_ms = 60000,     //
+      .user_ctx = app,              // <-- Przekazujemy app_t
+  };
+  ctrl_srv_init(&ctrl_srv_storage, &ctrl_srv_cfg, &ctrl_srv);
 
-  // Test 3: Symulacja zdarzenia z pipeline (np. wchodzimy w stan PLAYING)
-  app_evt_t evt = {.id = APP_EVT_PIPE_STATE_CHANGED};
-  evt.data.pipe.state = PIPE_STATE_RUNNING;
-  xQueueSend(app_get_evt_queue(app), &evt, 100);
+  // 4. Wstrzykujemy uchwyty do APP
+  app_set_handles(app, wifi, ctrl_srv);
 
-  vTaskDelay(pdMS_TO_TICKS(1000)); // Dajemy czas taskowi APP na przetworzenie
-  printf("Final APP state: %d\n", app_get_state(app));
-
-  app_destroy(app);
+  // 5. Startujemy system
+  app_start(app);
 }

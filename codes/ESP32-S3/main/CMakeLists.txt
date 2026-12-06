@@ -10,4 +10,5 @@ idf_component_register(
         nvs_flash
         esp_timer
         app
+        ctrl
 )

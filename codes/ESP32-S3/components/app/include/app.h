@@ -3,11 +3,21 @@
 
 #include "app_cmd.h"
 #include "app_config.h"
+#include "wifi.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Rozmiar pamięci na całą strukturę APP.
+ * Musi być >= sizeof(struct app_s). Sprawdzane przez _Static_assert w app.c.
+ * Wartość 16384 (16 KB) jest bezpieczna: stos (8KB) + kolejki + zmienne. */
+#define APP_STORAGE_SIZE 16384
+
+typedef struct {
+  uint8_t _opaque[APP_STORAGE_SIZE];
+} __attribute__((aligned(8))) app_handle_storage_t;
 
 typedef enum {
   APP_OK = 0,
@@ -18,11 +28,11 @@ typedef enum {
   APP_ERR_FAIL = -5,
 } app_err_t;
 
-/* Opaque handles – decyzja (a): app.h nie ciągnie ctrl_srv.h / ctrl_uart.h */
+/* Opaque handles */
 struct pipeline_s;
 struct ctrl_srv_s;
 struct ctrl_uart_s;
-struct wifi_mgr_s;
+struct wifi_s;
 
 typedef struct app_s *app_t;
 
@@ -31,14 +41,9 @@ typedef struct {
   struct pipeline_s *pipeline;
   struct ctrl_srv_s *srv;
   struct ctrl_uart_s *uart;
-  struct wifi_mgr_s *wifi;
+  struct wifi_s *wifi;
 
-  /* Kolejki */
-  size_t cmd_queue_len;
-  size_t evt_queue_len;
-
-  /* Task */
-  uint32_t task_stack;
+  /* Task (bez stack_size, bo to już makro w app_config.h) */
   uint32_t task_prio;
   int task_core;
 
@@ -46,25 +51,28 @@ typedef struct {
   uint32_t default_cmd_timeout_ms;
 
   /* SAFE state */
-  uint32_t safe_enter_err_threshold; /*!< np. 3 błędy */
-  uint32_t safe_enter_window_ms;     /*!< w oknie np. 5000 ms */
+  uint32_t safe_enter_err_threshold;
+  uint32_t safe_enter_window_ms;
 } app_cfg_t;
 
-app_err_t app_create(const app_cfg_t *cfg, app_t *out);
+/* API */
+
+/* Zmiana sygnatury: przyjmuje storage */
+app_err_t app_create(app_handle_storage_t *storage, const app_cfg_t *cfg,
+                     app_t *out);
 app_err_t app_destroy(app_t app);
 
-/** Bezpieczne wysłanie komendy spoza APP (mutex + kolejka). */
+app_err_t app_start(app_t app);
+
 app_err_t app_send_cmd(app_t app, const app_cmd_t *cmd, uint32_t timeout_ms);
-
-/** Dla ctrl_srv / ctrl_uart – podłączenie do kolejki wejściowej. */
-QueueHandle_t app_get_cmd_queue(app_t app);
-
-/** Dla pipeline event_cb / wifi_mgr – podłączenie do kolejki zdarzeń. */
-QueueHandle_t app_get_evt_queue(app_t app);
-
-app_state_t app_get_state(app_t app); /* atomowo */
-
+app_err_t app_post_event(app_t app, const app_evt_t *evt);
+app_state_t app_get_state(app_t app);
 const char *app_err_to_str(app_err_t err);
+
+void app_set_handles(app_t app, struct wifi_s *wifi, struct ctrl_srv_s *srv);
+void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
+                           const wifi_evt_data_t *data);
+void app_handle_srv_cmd(void *ctx, const app_cmd_t *cmd);
 
 #ifdef __cplusplus
 }
