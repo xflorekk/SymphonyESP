@@ -41,6 +41,8 @@ struct ctrl_srv_s {
   volatile bool running;
   int listen_fd;
   ctrl_cli_t cli[CTRL_SRV_MAX_CLIENTS];
+
+  ctrl_srv_diag_t diag;
 };
 
 _Static_assert(sizeof(struct ctrl_srv_s) <= CTRL_SRV_STORAGE_SIZE,
@@ -144,28 +146,26 @@ static int extract_line_locked(ctrl_srv_t srv, int idx, char *out,
 }
 
 /* Zamykanie nieaktywnych klientów */
+/* Zamykanie nieaktywnych klientów */
 static void check_idle_clients(ctrl_srv_t srv) {
   if (srv->cfg.idle_timeout_ms == 0)
     return;
 
   TickType_t now = xTaskGetTickCount();
   TickType_t timeout_ticks = pdMS_TO_TICKS(srv->cfg.idle_timeout_ms);
-  int to_close[CTRL_SRV_MAX_CLIENTS];
-  int n_close = 0;
 
   xSemaphoreTake(srv->lock, portMAX_DELAY);
   for (int i = 0; i < srv->cfg.max_clients; i++) {
     if (srv->cli[i].in_use &&
         (now - srv->cli[i].last_activity) > timeout_ticks) {
-      to_close[n_close++] = srv->cli[i].fd;
+      APP_LOGI("CtrlSrv: idle timeout, closed fd=%d", srv->cli[i].fd);
       close(srv->cli[i].fd);
       srv->cli[i].in_use = false;
-      APP_LOGI("CtrlSrv: idle timeout, closed fd=%d", srv->cli[i].fd);
+      srv->cli[i].fd = -1; // <-- KLUCZOWE: resetujemy fd!
+      srv->diag.current_clients--;
     }
   }
   xSemaphoreGive(srv->lock);
-
-  // Tu można by wywołać on_disconnect, jeśli dodamy go do cfg
 }
 
 /* ====================================================================
@@ -202,68 +202,46 @@ static void ctrl_srv_task(void *arg) {
   char line_buf[CTRL_SRV_RX_BUF_SIZE];
 
   while (srv->running) {
-    fd_set read_fds;
-    FD_ZERO(&read_fds);
-    FD_SET(listen_fd, &read_fds);
-    int max_fd = listen_fd;
-
-    xSemaphoreTake(srv->lock, portMAX_DELAY);
-    for (int i = 0; i < srv->cfg.max_clients; i++) {
-      if (srv->cli[i].in_use) {
-        FD_SET(srv->cli[i].fd, &read_fds);
-        if (srv->cli[i].fd > max_fd)
-          max_fd = srv->cli[i].fd;
-      }
-    }
-    xSemaphoreGive(srv->lock);
-
-    struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
-    int ret = select(max_fd + 1, &read_fds, NULL, NULL, &tv);
-
-    if (ret < 0) {
-      if (errno == EINTR)
-        continue;
-      APP_LOGE("CtrlSrv: select failed errno=%d", errno);
-      break;
-    }
-
-    if (ret == 0) {
-      check_idle_clients(srv);
-      continue;
-    }
-
-    // Nowe połączenie
-    if (FD_ISSET(listen_fd, &read_fds)) {
+    // 1. Akceptacja nowych klientów (w pętli, aby opróżnić kolejkę)
+    while (1) {
       struct sockaddr_in cli_addr;
       socklen_t len = sizeof(cli_addr);
       int new_fd = accept(listen_fd, (struct sockaddr *)&cli_addr, &len);
-      if (new_fd >= 0) {
-        int cflags = fcntl(new_fd, F_GETFL, 0);
-        fcntl(new_fd, F_SETFL, cflags | O_NONBLOCK);
 
-        xSemaphoreTake(srv->lock, portMAX_DELAY);
-        int idx = find_free_slot_locked(srv);
-        if (idx >= 0) {
-          srv->cli[idx].fd = new_fd;
-          srv->cli[idx].in_use = true;
-          srv->cli[idx].rx_len = 0;
-          srv->cli[idx].discarding = false;
-          srv->cli[idx].last_activity = xTaskGetTickCount();
-          APP_LOGI("CtrlSrv: new client fd=%d", new_fd);
-        } else {
-          close(new_fd);
+      if (new_fd < 0) {
+        if (errno != EWOULDBLOCK && errno != EAGAIN) {
+          APP_LOGW("CtrlSrv: accept failed errno=%d", errno);
         }
-        xSemaphoreGive(srv->lock);
+        break;
       }
+
+      int cflags = fcntl(new_fd, F_GETFL, 0);
+      fcntl(new_fd, F_SETFL, cflags | O_NONBLOCK);
+
+      xSemaphoreTake(srv->lock, portMAX_DELAY);
+      int idx = find_free_slot_locked(srv);
+      if (idx >= 0) {
+        srv->cli[idx].fd = new_fd;
+        srv->cli[idx].in_use = true;
+        srv->cli[idx].rx_len = 0;
+        srv->cli[idx].discarding = false;
+        srv->cli[idx].last_activity = xTaskGetTickCount();
+        srv->diag.current_clients++;
+        srv->diag.total_connections++;
+        APP_LOGI("CtrlSrv: new client fd=%d", new_fd);
+      } else {
+        APP_LOGW("CtrlSrv: no free slots, closing fd=%d", new_fd);
+        close(new_fd);
+      }
+      xSemaphoreGive(srv->lock);
     }
 
-    // Dane od klientów
+    // 2. Odbiór danych od klientów (nieblokujące recv)
     for (int i = 0; i < srv->cfg.max_clients; i++) {
       int fd = -1;
       xSemaphoreTake(srv->lock, portMAX_DELAY);
-      if (srv->cli[i].in_use && FD_ISSET(srv->cli[i].fd, &read_fds)) {
+      if (srv->cli[i].in_use)
         fd = srv->cli[i].fd;
-      }
       xSemaphoreGive(srv->lock);
 
       if (fd < 0)
@@ -273,11 +251,11 @@ static void ctrl_srv_task(void *arg) {
       if (r == 0 || (r < 0 && errno != EWOULDBLOCK && errno != EAGAIN)) {
         // Rozłączenie
         xSemaphoreTake(srv->lock, portMAX_DELAY);
-        int idx = find_slot_by_fd_locked(srv, fd);
-        if (idx >= 0) {
+        if (srv->cli[i].in_use) { // Sprawdzamy czy nie zostało już zamknięte
           close(fd);
-          srv->cli[idx].in_use = false;
-          srv->cli[idx].fd = -1;
+          srv->cli[i].in_use = false;
+          srv->cli[i].fd = -1;
+          srv->diag.current_clients--;
           APP_LOGI("CtrlSrv: client fd=%d disconnected", fd);
         }
         xSemaphoreGive(srv->lock);
@@ -285,31 +263,27 @@ static void ctrl_srv_task(void *arg) {
       }
 
       if (r > 0) {
+        srv->diag.rx_bytes += r;
         xSemaphoreTake(srv->lock, portMAX_DELAY);
-        int idx = find_slot_by_fd_locked(srv, fd);
-        if (idx >= 0) {
-          append_rx_locked(srv, idx, tmp_buf, r);
-        }
+        append_rx_locked(srv, i, tmp_buf, r);
         xSemaphoreGive(srv->lock);
 
-        if (idx < 0)
-          continue;
-
-        // Wyciągamy kompletne linie POZA mutexem!
+        // Wyciąganie linii
         while (1) {
           xSemaphoreTake(srv->lock, portMAX_DELAY);
-          int l = extract_line_locked(srv, idx, line_buf, sizeof(line_buf));
+          int l = extract_line_locked(srv, i, line_buf, sizeof(line_buf));
           xSemaphoreGive(srv->lock);
 
           if (l < 0)
-            break; // Brak linii
+            break;
 
-          // MAMY PEŁNĄ LINIĘ (mutex zwolniony - nie blokujemy innych klientów!)
+          srv->diag.rx_lines++;
           app_cmd_t cmd;
           app_proto_err_t perr =
               app_proto_parse_line(line_buf, l, APP_ORIGIN_SRV, fd, &cmd);
 
           if (perr != APP_PROTO_OK) {
+            srv->diag.dropped_lines++;
             char err_buf[128];
             int err_len =
                 app_proto_serialize_err(NULL, perr, err_buf, sizeof(err_buf));
@@ -322,6 +296,12 @@ static void ctrl_srv_task(void *arg) {
         }
       }
     }
+
+    // 3. Sprawdzenie timeoutów
+    check_idle_clients(srv);
+
+    // 4. KLUCZOWE: oddajemy CPU (10 ms). To zapobiega Watchdogowi.
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 
   // Sprzątanie
@@ -336,7 +316,7 @@ static void ctrl_srv_task(void *arg) {
 cleanup:
   srv->listen_fd = -1;
   srv->task_h = NULL;
-  xSemaphoreGive(srv->stopped_sem); // Powiadamiamy stop()
+  xSemaphoreGive(srv->stopped_sem);
   vTaskDelete(NULL);
 }
 
@@ -420,6 +400,26 @@ ctrl_srv_err_t ctrl_srv_send_all(ctrl_srv_t srv, const char *data, size_t len) {
       send(srv->cli[i].fd, data, len, 0);
     }
   }
+  xSemaphoreGive(srv->lock);
+  return CTRL_SRV_OK;
+}
+
+ctrl_srv_err_t ctrl_srv_get_diag(ctrl_srv_t srv, ctrl_srv_diag_t *out) {
+  if (!srv || !out)
+    return CTRL_SRV_ERR_INVALID_ARG;
+  xSemaphoreTake(srv->lock, portMAX_DELAY);
+  *out = srv->diag;
+  xSemaphoreGive(srv->lock);
+  return CTRL_SRV_OK;
+}
+
+ctrl_srv_err_t ctrl_srv_reset_diag(ctrl_srv_t srv) {
+  if (!srv)
+    return CTRL_SRV_ERR_INVALID_ARG;
+  xSemaphoreTake(srv->lock, portMAX_DELAY);
+  uint32_t cur = srv->diag.current_clients; // Zachowujemy aktualne
+  memset(&srv->diag, 0, sizeof(srv->diag));
+  srv->diag.current_clients = cur;
   xSemaphoreGive(srv->lock);
   return CTRL_SRV_OK;
 }

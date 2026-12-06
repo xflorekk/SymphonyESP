@@ -40,7 +40,7 @@ typedef struct {
  * ==================================================================== */
 
 #define PIPE_STAGE_CTRL_TIMEOUT_MS 500U
-#define PIPE_API_CMD_TIMEOUT_MS 1000U
+#define PIPE_API_CMD_TIMEOUT_MS 5000U
 
 static _Atomic bool s_instance_active = false;
 

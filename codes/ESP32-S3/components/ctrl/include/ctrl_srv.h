@@ -37,6 +37,15 @@ typedef struct {
   void *user_ctx;
 } ctrl_srv_cfg_t;
 
+typedef struct {
+  uint32_t total_connections;
+  uint32_t current_clients;
+  uint32_t rx_bytes;
+  uint32_t tx_bytes;
+  uint32_t rx_lines;
+  uint32_t dropped_lines;
+} ctrl_srv_diag_t;
+
 ctrl_srv_err_t ctrl_srv_init(ctrl_srv_handle_storage_t *storage,
                              const ctrl_srv_cfg_t *cfg, ctrl_srv_t *out);
 ctrl_srv_err_t ctrl_srv_start(ctrl_srv_t srv);
@@ -46,6 +55,9 @@ ctrl_srv_err_t ctrl_srv_stop(ctrl_srv_t srv);
 ctrl_srv_err_t ctrl_srv_send_to(ctrl_srv_t srv, int fd, const char *data,
                                 size_t len);
 ctrl_srv_err_t ctrl_srv_send_all(ctrl_srv_t srv, const char *data, size_t len);
+
+ctrl_srv_err_t ctrl_srv_get_diag(ctrl_srv_t srv, ctrl_srv_diag_t *out);
+ctrl_srv_err_t ctrl_srv_reset_diag(ctrl_srv_t srv);
 
 const char *ctrl_srv_err_to_str(ctrl_srv_err_t err);
 

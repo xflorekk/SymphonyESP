@@ -3,6 +3,7 @@
 
 #include "app_cmd.h"
 #include "app_config.h"
+#include "pipeline.h"
 #include "wifi.h"
 #include <stdint.h>
 
@@ -13,7 +14,7 @@ extern "C" {
 /* Rozmiar pamięci na całą strukturę APP.
  * Musi być >= sizeof(struct app_s). Sprawdzane przez _Static_assert w app.c.
  * Wartość 16384 (16 KB) jest bezpieczna: stos (8KB) + kolejki + zmienne. */
-#define APP_STORAGE_SIZE 16384
+#define APP_STORAGE_SIZE (32 * 1024)
 
 typedef struct {
   uint8_t _opaque[APP_STORAGE_SIZE];
@@ -38,7 +39,7 @@ typedef struct app_s *app_t;
 
 typedef struct {
   /* Uchwyty podsystemów (tworzone w main.c, wstrzykiwane tutaj) */
-  struct pipeline_s *pipeline;
+  struct pipeline_s *pipe;
   struct ctrl_srv_s *srv;
   struct ctrl_uart_s *uart;
   struct wifi_s *wifi;
@@ -69,10 +70,12 @@ app_err_t app_post_event(app_t app, const app_evt_t *evt);
 app_state_t app_get_state(app_t app);
 const char *app_err_to_str(app_err_t err);
 
-void app_set_handles(app_t app, struct wifi_s *wifi, struct ctrl_srv_s *srv);
+void app_set_handles(app_t app, struct wifi_s *wifi, struct ctrl_srv_s *srv,
+                     struct pipeline_s *pipe);
 void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
                            const wifi_evt_data_t *data);
 void app_handle_srv_cmd(void *ctx, const app_cmd_t *cmd);
+void app_handle_pipe_event(const pipeline_event_t *evt, void *user_ctx);
 
 #ifdef __cplusplus
 }
