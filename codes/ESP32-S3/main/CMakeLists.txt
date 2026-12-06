@@ -4,11 +4,5 @@ idf_component_register(
     INCLUDE_DIRS
         "."
     REQUIRES
-        wifi
-        asrc
-        pipeline
-        nvs_flash
-        esp_timer
         app
-        ctrl
 )

@@ -1,23 +1,27 @@
+/**
+ * @file app_config.h - defines task, queue, logging for app component
+ *
+ */
 #ifndef APP_CONFIG_H
 #define APP_CONFIG_H
 
-/* ---- Detekcja platformy ---- */
 #if defined(ESP_PLATFORM)
-#define APP_PLATFORM_ESP 1
+#define PLATFORM_ESP 1
 #else
-#define APP_PLATFORM_ESP 0
+#define PLATFORM_ESP 0
 #endif
 
-/* ---- FreeRTOS ---- */
-#if APP_PLATFORM_ESP
+/* FreeRTOS */
+#if PLATFORM_ESP
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+
 #endif
 
-/* ---- Logi ---- */
-#if APP_PLATFORM_ESP
+#if PLATFORM_ESP
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 
@@ -40,7 +44,7 @@
   } while (0)
 #endif
 
-/* ---- Task defaults ---- */
+/* Task config */
 #ifndef APP_TASK_CORE
 #define APP_TASK_CORE 0
 #endif
@@ -51,7 +55,7 @@
 #define APP_TASK_STACK 8192U
 #endif
 
-/* ---- Kolejki ---- */
+/* ---- Queues ---- */
 #ifndef APP_CMD_QUEUE_LEN
 #define APP_CMD_QUEUE_LEN 8U
 #endif
@@ -59,17 +63,9 @@
 #define APP_EVT_QUEUE_LEN 16U
 #endif
 
-/* ---- Timeouty ---- */
+/* ---- Timeouts ---- */
 #ifndef APP_DEFAULT_CMD_TIMEOUT_MS
 #define APP_DEFAULT_CMD_TIMEOUT_MS 1000U
-#endif
-
-/* ---- SAFE state ---- */
-#ifndef APP_SAFE_ENTER_ERR_THRESHOLD
-#define APP_SAFE_ENTER_ERR_THRESHOLD 3U
-#endif
-#ifndef APP_SAFE_ENTER_WINDOW_MS
-#define APP_SAFE_ENTER_WINDOW_MS 5000U
 #endif
 
 #endif /* APP_CONFIG_H */
