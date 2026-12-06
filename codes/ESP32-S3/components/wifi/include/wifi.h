@@ -29,6 +29,7 @@ extern "C" {
 #endif
 
 #include <esp_wifi.h>
+#include <esp_wifi_types_generic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
