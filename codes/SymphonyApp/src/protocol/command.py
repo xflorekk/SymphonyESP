@@ -15,8 +15,8 @@ class Command:
 
     def to_dict(self) -> dict:
         return {
-            "cmd": self.cmd_id.name,
-            "req_id": self.req_id,
+            "cmd": self.cmd_id.name.lower(),
+            "id": self.req_id,
             "args": self.args
         }
 
@@ -47,7 +47,7 @@ class Command:
             {
                 "host": host,
                 "port": port,
-                "codec": codec.name
+                "codec": codec.name.lower()
             }
         )
 
@@ -67,7 +67,7 @@ class Command:
             req_id,
             {
                 "url": url,
-                "codec": codec.name
+                "codec": codec.name.lower()
             }
         )
 

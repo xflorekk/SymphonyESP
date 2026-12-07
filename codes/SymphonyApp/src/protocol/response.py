@@ -29,39 +29,79 @@ class Response:
 
     @classmethod
     def from_json(cls, message: str) -> "Response":
+
         payload = json.loads(message)
 
         if not isinstance(payload, dict):
             raise ValueError("Expected a JSON object")
 
-        raw_type = str(
-            payload.get("type", "unknown")
-        ).lower()
+        req_id = payload.get(
+            "id",
+            payload.get("req_id")
+        )
 
-        try:
-            response_type = ResponseType(raw_type)
-        except ValueError:
-            response_type = ResponseType.UNKNOWN
+        status = payload.get("status")
+        raw_type = payload.get("type")
 
         data = payload.get("data", payload)
 
         if not isinstance(data, dict):
-            raise ValueError("Invalid response data")
+            data = payload
+
+        # Event message
+        if "evt" in payload:
+            response_type = ResponseType.EVENT
+
+        # Error response
+        elif status in ("err", "error"):
+            response_type = ResponseType.ERROR
+
+        # Device status response
+        elif (
+            raw_type == "status"
+            or "app_state" in data
+        ):
+            response_type = ResponseType.STATUS
+
+        # Diagnostics response
+        elif (
+            raw_type == "diag"
+            or "cmd_cnt" in data
+            or "err_cnt" in data
+            or "evt_cnt" in data
+        ):
+            response_type = ResponseType.DIAG
+
+        # Command acknowledgement
+        elif status == "ok" or raw_type == "ack":
+            response_type = ResponseType.ACK
+
+        # Alternative response format
+        elif raw_type == "event":
+            response_type = ResponseType.EVENT
+
+        elif raw_type == "error":
+            response_type = ResponseType.ERROR
+
+        else:
+            response_type = ResponseType.UNKNOWN
 
         return cls(
             response_type=response_type,
-            req_id=payload.get("req_id"),
+            req_id=req_id,
             data=data
         )
 
     @staticmethod
     def _parse_enum(enum_class, value):
+
         if isinstance(value, str):
             return enum_class[value.upper()]
 
         return enum_class(value)
 
     def to_device_status(self) -> DeviceStatus:
+
         if self.response_type != ResponseType.STATUS:
             raise ValueError("Response is not a status")
 
@@ -111,3 +151,20 @@ class Response:
 
     def is_error(self) -> bool:
         return self.response_type == ResponseType.ERROR
+
+    def is_event(self) -> bool:
+        return self.response_type == ResponseType.EVENT
+
+    def get_error_message(self) -> str | None:
+
+        if not self.is_error():
+            return None
+
+        return self.data.get("msg", "Unknown error")
+
+    def get_event_name(self) -> str | None:
+
+        if not self.is_event():
+            return None
+
+        return self.data.get("evt")
