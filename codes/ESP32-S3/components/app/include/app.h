@@ -41,6 +41,7 @@ typedef struct app_s *app_t;
 typedef struct {
   /* Subsystems (components) handles, injected here */
   struct wifi_s *wifi;
+  struct ctrl_srv_s *ctrl_srv;
   /* Default values for task setup, timeouts are set in app_config.h */
 } app_cfg_t;
 
@@ -66,10 +67,14 @@ app_err_t app_post_event(app_t app, const app_evt_t *evt);
 
 /* ---- Subsystem handles ---- */
 // TODO: in future add for CTRL, WIFI, PIPELINE
-void app_set_handles(app_t app, struct wifi_s *wifi);
+void app_set_handles(app_t app, struct wifi_s *wifi, struct ctrl_srv_s *ctrl_srv);
 
-void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
+void app_wifi_on_evt_cb(void *ctx, wifi_evt_t evt,
                            const wifi_evt_data_t *data);
+
+void app_ctrl_srv_on_cmd_cb(void *ctx, const app_cmd_t *cmd);
+
+void app_ctrl_srv_on_evt_cb(void *ctx, const app_evt_t *evt);
 
 #ifdef __cplusplus
 }

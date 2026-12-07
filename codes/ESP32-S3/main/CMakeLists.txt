@@ -6,5 +6,6 @@ idf_component_register(
     REQUIRES
         app
         wifi
+        ctrl
         nvs_flash
 )

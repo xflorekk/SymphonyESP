@@ -11,6 +11,7 @@
 #include "app_config.h"
 #include "app_proto.h"
 #include "app_sys.h"
+#include "ctrl_srv.h"
 #include "wifi.h"
 #include <freertos/idf_additions.h>
 #include <portmacro.h>
@@ -66,11 +67,22 @@ static void set_state(app_t app, app_state_id_t new_state) {
 
 static void unicast_reply(app_t app, const app_cmd_t *cmd, const char *json,
                           int len) {
-  // depending on client_fd
+  if (len <= 0 || !json) {
+    return;
+  }
+  if (cmd->origin == APP_CMD_ORIGIN_SRV && app->cfg.ctrl_srv &&
+      cmd->client_fd >= 0) {
+    ctrl_srv_send_to(app->cfg.ctrl_srv, cmd->client_fd, json, (size_t)len);
+  }
 }
 
 static void broadcast_reply(app_t app, const char *json, int len) {
-  // send to all fd's
+  if (len <= 0 || !json) {
+    return;
+  }
+  if (app->cfg.ctrl_srv) {
+    ctrl_srv_send_all(app->cfg.ctrl_srv, json, (size_t)len);
+  }
 }
 
 /*
@@ -100,7 +112,9 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
   case APP_CMD_PLAY_TCP_STREAM: {
     app->status.tcp_stream.codec = cmd->args.tcp_stream.codec;
     app->status.tcp_stream.port = cmd->args.tcp_stream.port;
-    // kopiowanie stringu 'host'
+    strlcpy(app->status.tcp_stream.host, cmd->args.tcp_stream.host,
+        sizeof(app->status.tcp_stream.host));
+    app->status.tcp_stream.active = true;
 
     /* WYWOŁANIE API PIPELINE */
     len = app_proto_serialize_ok(cmd, buf, sizeof(buf));
@@ -114,7 +128,8 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
   }
   case APP_CMD_PLAY_NET_RADIO: {
     app->status.net_radio.codec = cmd->args.net_radio.codec;
-    // copy URL to status
+    strlcpy(app->status.net_radio.url, cmd->args.net_radio.url,
+            sizeof(app->status.net_radio.url));
 
     // API PIPEPLINE
     len = app_proto_serialize_ok(cmd, buf, sizeof(buf));
@@ -144,22 +159,26 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     break;
 
   default:
+    len = app_proto_serialize_err(NULL, APP_PROTO_ERR_UNKNOWN_CMD, buf, sizeof(buf));
+    unicast_reply(app, cmd, buf, sizeof(len));
     break;
   }
 }
 
 static void handle_evt(app_t app, const app_evt_t *evt) {
-  char buf[256];
+  char buf[1024];
   int len = app_proto_serialize_evt(evt, buf, sizeof(buf));
 
   switch (evt->evt_id) {
   case APP_EVT_WIFI_GOT_IP:
     APP_LOGI("Got IP, starting server...");
     // start network tasks, do not broadcast
+    ctrl_srv_start(app->cfg.ctrl_srv);
     break;
   case APP_EVT_WIFI_DISCONNECTED:
     APP_LOGI("WiFi Disconnected, stopping server...");
     // stop network tasks,
+    ctrl_srv_stop(app->cfg.ctrl_srv);
     break;
   case APP_EVT_CTRL_SRV_NEW_CLIENT:
     if (len > 0) {
@@ -236,7 +255,6 @@ app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
 
   app->qset = xQueueCreateSet(APP_CMD_QUEUE_LEN + APP_EVT_QUEUE_LEN);
 
-  app->qset = xQueueCreateSet(APP_CMD_QUEUE_LEN + APP_EVT_QUEUE_LEN);
   if (!app->cmd_q || !app->evt_q || !app->qset) {
     return APP_ERR_NO_MEM;
   }
@@ -270,7 +288,8 @@ app_err_t app_destroy(app_t app) {
   app_evt_t req = {.evt_id = APP_EVT_DESTROY_REQ};
   xQueueSend(app->evt_q, &req, 0);
 
-  vTaskDelay(pdMS_TO_TICKS(50));
+  // TODO: change in the future (sem aproach)
+  vTaskDelay(pdMS_TO_TICKS(500));
 
   if (app->qset) {
     vQueueDelete(app->qset);
@@ -328,9 +347,13 @@ app_err_t app_post_event(app_t app, const app_evt_t *evt) {
 /*
  * 5. Handles ...
  */
-void app_set_handles(app_t app, struct wifi_s *wifi) { app->cfg.wifi = wifi; }
+void app_set_handles(app_t app, struct wifi_s *wifi,
+                     struct ctrl_srv_s *ctrl_srv) {
+  app->cfg.wifi = wifi;
+  app->cfg.ctrl_srv = ctrl_srv;
+}
 
-void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
+void app_wifi_on_evt_cb(void *ctx, wifi_evt_t evt,
                            const wifi_evt_data_t *data) {
   app_t app = (app_t)ctx;
   if (!app) {
@@ -359,6 +382,14 @@ void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
     return;
   }
   app_post_event(app, &app_evt);
+}
+
+void app_ctrl_srv_on_cmd_cb(void *ctx, const app_cmd_t *cmd) {
+  app_send_cmd(ctx, cmd, 100);
+}
+
+void app_ctrl_srv_on_evt_cb(void *ctx, const  app_evt_t *evt) {
+  app_post_event(ctx, evt);
 }
 
 const char *app_err_to_str(app_err_t err) {

@@ -6,4 +6,5 @@ idf_component_register(
         "include"
     REQUIRES     
         wifi
+        ctrl
 )

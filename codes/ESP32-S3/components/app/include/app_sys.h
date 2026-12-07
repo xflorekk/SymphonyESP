@@ -13,6 +13,7 @@ extern "C" {
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #define APP_HOST_MAX_LEN 64
 #define APP_URL_MAX_LEN 256
