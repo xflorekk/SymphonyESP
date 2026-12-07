@@ -61,3 +61,7 @@ Desktop.ini
 *.aac
 *.wav
 *.flac
+
+.venv/
+__pycache__/
+*.pyc
