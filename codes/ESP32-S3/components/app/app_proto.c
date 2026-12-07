@@ -8,6 +8,7 @@
 #include "app_proto.h"
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -405,6 +406,86 @@ static app_proto_err_t parse_optional_codec(const char *line, size_t len,
   return APP_PROTO_OK;
 }
 
+static const char *codec_to_str(app_codec_t codec) {
+  switch (codec) {
+  case APP_CODEC_MP3:
+    return "mp3";
+  case APP_CODEC_AAC:
+    return "aac";
+  case APP_CODEC_PCM:
+    return "pcm";
+  case APP_CODEC_NONE:
+  default:
+    return "none";
+  }
+}
+
+static bool append_fmt(char *out, size_t out_cap, size_t *pos, const char *fmt,
+                       ...) {
+  if (*pos >= out_cap) {
+    return false;
+  }
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(out + *pos, out_cap - *pos, fmt, args);
+  va_end(args);
+  if (n < 0 || (size_t)n >= out_cap - *pos) {
+    return false;
+  }
+  *pos += (size_t)n;
+  return true;
+}
+
+static bool append_json_str(char *out, size_t out_cap, size_t *pos,
+                            const char *src, size_t max_src_len) {
+  if (!append_fmt(out, out_cap, pos, "\"")) {
+    return false;
+  }
+  for (size_t i = 0; i < max_src_len && src[i] != '\0'; i++) {
+    unsigned char c = (unsigned char)src[i];
+    bool ok = false;
+    switch (c) {
+    case '"':
+      ok = append_fmt(out, out_cap, pos, "\\\"");
+      break;
+    case '\\':
+      ok = append_fmt(out, out_cap, pos, "\\\\");
+      break;
+    case '\b':
+      ok = append_fmt(out, out_cap, pos, "\\b");
+      break;
+    case '\f':
+      ok = append_fmt(out, out_cap, pos, "\\f");
+      break;
+    case '\n':
+      ok = append_fmt(out, out_cap, pos, "\\n");
+      break;
+    case '\r':
+      ok = append_fmt(out, out_cap, pos, "\\r");
+      break;
+    case '\t':
+      ok = append_fmt(out, out_cap, pos, "\\t");
+      break;
+    default:
+      if (c < 0x20) {
+        ok = append_fmt(out, out_cap, pos, "\\u%04x", c);
+      } else {
+        if (*pos + 1 >= out_cap) {
+          return false;
+        }
+        out[(*pos)++] = (char)c;
+        out[*pos] = '\0';
+        ok = true;
+      }
+      break;
+    }
+    if (!ok) {
+      return false;
+    }
+  }
+  return append_fmt(out, out_cap, pos, "\"");
+}
+
 /* ====================================================================
  * 2. API - Parser
  * ==================================================================== */
@@ -603,6 +684,14 @@ int app_proto_serialize_evt(const app_evt_t *evt, char *out, size_t out_cap) {
                    "{\"evt\":\"srv_client_del\",\"ts\":%lu,\"fd\":%d}\n", ts,
                    evt->args.ctrl_srv.client_fd);
     break;
+  case APP_EVT_DESTROY_REQ:
+    len = snprintf(out, out_cap, "{\"evt\":\"destroy_req\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_AUDIO_VOLUME_CHANGED:
+    len = snprintf(out, out_cap,
+                   "{\"evt\":\"vol_changed\",\"ts\":%lu,\"vol\":%u}\n", ts,
+                   (unsigned int)evt->args.audio.new_volume);
+    break;
   default:
     return APP_PROTO_ERR_UNKNOWN_CMD;
   }
@@ -625,16 +714,45 @@ int app_proto_serialize_status(const app_status_t *status, char *out,
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
-  int len =
-      snprintf(out, out_cap, "{\"status\":\"ok\",\"data\":{\"state\":%d}}\n",
-               (int)status->app_state);
-  if (len < 0) {
-    return APP_PROTO_ERR_SYNTAX;
-  }
-  if ((size_t)len >= out_cap) {
+  size_t pos = 0;
+  if (!append_fmt(out, out_cap, &pos,
+                  "{\"status\":\"ok\",\"data\":{\"state\":%d,\"uptime\":%lu,"
+                  "\"vol\":%u,\"fmt\":{\"rate\":%lu,\"ch\":%u,\"bits\":%u},"
+                  "\"tcp\":{\"active\":%s,\"host\":",
+                  (int)status->app_state, (unsigned long)status->uptime_ms,
+                  (unsigned int)status->audio.volume,
+                  (unsigned long)status->format.sample_rate,
+                  (unsigned int)status->format.channels,
+                  (unsigned int)status->format.bits,
+                  status->tcp_stream.active ? "true" : "false")) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
-  return len;
+
+  if (!append_json_str(out, out_cap, &pos, status->tcp_stream.host,
+                       sizeof(status->tcp_stream.host))) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_fmt(out, out_cap, &pos,
+                  ",\"port\":%u,\"codec\":\"%s\"},"
+                  "\"radio\":{\"active\":%s,\"url\":",
+                  (unsigned int)status->tcp_stream.port,
+                  codec_to_str(status->tcp_stream.codec),
+                  status->net_radio.active ? "true" : "false")) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_json_str(out, out_cap, &pos, status->net_radio.url,
+                       sizeof(status->net_radio.url))) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_fmt(out, out_cap, &pos, ",\"codec\":\"%s\"}}}\n",
+                  codec_to_str(status->net_radio.codec))) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  return (int)pos;
 }
 
 const char *app_proto_err_to_str(app_proto_err_t err) {

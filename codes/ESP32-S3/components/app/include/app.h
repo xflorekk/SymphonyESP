@@ -27,6 +27,8 @@ typedef enum {
   APP_OK = 0,               /*!< Success.*/
   APP_ERR_INVALID_ARG = -1, /*!< Argument is invalid, e.g. NULL.*/
   APP_ERR_TIMEOUT = -2,     /*!< Timeout.*/
+  APP_ERR_NO_MEM = -3,
+  APP_ERR_STATE = -4,
 } app_err_t;
 
 /**
@@ -54,8 +56,6 @@ app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
 app_err_t app_destroy(app_t app);
 
 app_err_t app_start_system(app_t app);
-
-app_err_t app_stop_system(app_t app);
 
 app_err_t app_send_cmd(app_t app, const app_cmd_t *cmd, uint32_t timeout_ms);
 

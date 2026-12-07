@@ -80,6 +80,11 @@ typedef enum {
   //
   APP_EVT_CTRL_SRV_NEW_CLIENT,
   APP_EVT_CTRL_SRV_DELETE_CLIENT,
+  //
+  APP_EVT_DESTROY_REQ,
+  //
+  APP_EVT_AUDIO_VOLUME_CHANGED,
+  APP_EVT_AUDIO_SOURCE_CHANGED,
 } app_evt_id_t;
 
 typedef enum {
@@ -112,12 +117,41 @@ typedef struct {
     struct {
       app_state_id_t new_state;
     } pipeline;
+    struct {
+      uint8_t new_volume;
+    } audio;
   } args;
 } app_evt_t;
 
 typedef struct {
   app_state_id_t app_state;
-  // TODO: in future, can be union for diagnostics, metadata, etc.
+
+  /* Audio state */
+  struct {
+    uint8_t volume;
+  } audio;
+
+  /* Source state*/
+  struct {
+    bool active;
+    char host[APP_HOST_MAX_LEN];
+    uint16_t port;
+    app_codec_t codec;
+  } tcp_stream;
+  struct {
+    bool active;
+    char url[APP_URL_MAX_LEN];
+    app_codec_t codec;
+  } net_radio;
+
+  /* Audio format*/
+  struct {
+    uint32_t sample_rate;
+    uint8_t channels;
+    uint8_t bits;
+  } format;
+
+  uint32_t uptime_ms;
 } app_status_t;
 
 #ifdef __cplusplus
