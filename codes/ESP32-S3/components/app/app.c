@@ -11,8 +11,9 @@
 #include "app_config.h"
 #include "app_proto.h"
 #include "app_sys.h"
-#include "freertos/idf_additions.h"
-#include "portmacro.h"
+#include "wifi.h"
+#include <freertos/idf_additions.h>
+#include <portmacro.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -295,6 +296,13 @@ app_err_t app_start_system(app_t app) {
   APP_LOGI("Starting APP subsystems...");
 
   // TODO: add subsystem startup
+  if (app->cfg.wifi) {
+    wifi_err_t w_err = wifi_start(app->cfg.wifi);
+    if (w_err != WIFI_OK) {
+      APP_LOGE("WiFi start failed: %d", w_err);
+      return APP_ERR_FAIL;
+    }
+  }
 
   set_state(app, APP_STATE_IDLE);
   return APP_OK;
@@ -318,8 +326,40 @@ app_err_t app_post_event(app_t app, const app_evt_t *evt) {
 }
 
 /*
- * 5. Handlers ...
+ * 5. Handles ...
  */
+void app_set_handles(app_t app, struct wifi_s *wifi) { app->cfg.wifi = wifi; }
+
+void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
+                           const wifi_evt_data_t *data) {
+  app_t app = (app_t)ctx;
+  if (!app) {
+    return;
+  }
+
+  app_evt_t app_evt = {0};
+  app_evt.timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+  switch (evt) {
+  case WIFI_EVT_GOT_IP:
+    app_evt.evt_id = APP_EVT_WIFI_GOT_IP;
+    break;
+  case WIFI_EVT_LOST_IP:
+    // TODO: add handle_event
+    app_evt.evt_id = APP_EVT_WIFI_LOST_IP;
+    return;
+  case WIFI_EVT_CONNECTED:
+    return;
+  case WIFI_EVT_FAIL:
+    return;
+  case WIFI_EVT_DISCONNECTED:
+    app_evt.evt_id = APP_EVT_WIFI_DISCONNECTED;
+    break;
+  default:
+    return;
+  }
+  app_post_event(app, &app_evt);
+}
 
 const char *app_err_to_str(app_err_t err) {
   switch (err) {

@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #include "app_sys.h"
+#include "wifi.h"
 
 /**
  * Storage size for APP struct (app_s), in bytes.
@@ -29,6 +30,7 @@ typedef enum {
   APP_ERR_TIMEOUT = -2,     /*!< Timeout.*/
   APP_ERR_NO_MEM = -3,
   APP_ERR_STATE = -4,
+  APP_ERR_FAIL = -5,
 } app_err_t;
 
 /**
@@ -38,6 +40,7 @@ typedef struct app_s *app_t;
 
 typedef struct {
   /* Subsystems (components) handles, injected here */
+  struct wifi_s *wifi;
   /* Default values for task setup, timeouts are set in app_config.h */
 } app_cfg_t;
 
@@ -63,6 +66,10 @@ app_err_t app_post_event(app_t app, const app_evt_t *evt);
 
 /* ---- Subsystem handles ---- */
 // TODO: in future add for CTRL, WIFI, PIPELINE
+void app_set_handles(app_t app, struct wifi_s *wifi);
+
+void app_handle_wifi_event(void *ctx, wifi_evt_t evt,
+                           const wifi_evt_data_t *data);
 
 #ifdef __cplusplus
 }
