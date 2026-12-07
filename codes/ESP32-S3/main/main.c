@@ -29,8 +29,8 @@ ESP_ERROR_CHECK(ret);
   }
 
   wifi_cfg_t wifi_cfg = {
-      .ssid = "",
-      .password = "",
+      .ssid = "fiberway.pl_6c",
+      .password = "28567911",
       .on_event = app_wifi_on_evt_cb,
       .user_ctx = app,
       .auto_reconnect = true,

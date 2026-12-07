@@ -98,7 +98,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     unicast_reply(app, cmd, buf, len);
     break;
 
-  case APP_CMD_SET_VOLUME:
+  case APP_CMD_SET_VOLUME: {
     app->status.audio.volume = cmd->args.audio.volume;
     len = app_proto_serialize_ok(cmd, buf, sizeof(buf));
     unicast_reply(app, cmd, buf, len);
@@ -108,12 +108,14 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         .args.audio.new_volume = cmd->args.audio.volume,
     };
     app_post_event(app, &evt);
+    APP_LOGI("volume=%d", app->status.audio.volume);
     break;
+  }
   case APP_CMD_PLAY_TCP_STREAM: {
     app->status.tcp_stream.codec = cmd->args.tcp_stream.codec;
     app->status.tcp_stream.port = cmd->args.tcp_stream.port;
     strlcpy(app->status.tcp_stream.host, cmd->args.tcp_stream.host,
-        sizeof(app->status.tcp_stream.host));
+            sizeof(app->status.tcp_stream.host));
     app->status.tcp_stream.active = true;
 
     /* WYWOŁANIE API PIPELINE */
@@ -124,6 +126,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS,
     };
     app_post_event(app, &evt);
+    APP_LOGI("play tcp stream req...");
     break;
   }
   case APP_CMD_PLAY_NET_RADIO: {
@@ -139,27 +142,32 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS,
     };
     app_post_event(app, &evt);
+    APP_LOGI("play net radio req...");
     break;
   }
   case APP_CMD_STOP:
     /* API PIPELINE - STOP */
     len = app_proto_serialize_ok(cmd, buf, sizeof(buf));
     unicast_reply(app, cmd, buf, len);
+    APP_LOGI("stop req...");
     break;
 
   case APP_CMD_PAUSE:
     /* API PIPELINE - PAUSE */
     len = app_proto_serialize_ok(cmd, buf, sizeof(buf));
     unicast_reply(app, cmd, buf, len);
+    APP_LOGI("pause req...");
     break;
   case APP_CMD_RESUME:
     /* API PIPELINE - RESUME */
     len = app_proto_serialize_ok(cmd, buf, sizeof(buf));
     unicast_reply(app, cmd, buf, len);
+    APP_LOGI("resume req...");
     break;
 
   default:
-    len = app_proto_serialize_err(NULL, APP_PROTO_ERR_UNKNOWN_CMD, buf, sizeof(buf));
+    len = app_proto_serialize_err(NULL, APP_PROTO_ERR_UNKNOWN_CMD, buf,
+                                  sizeof(buf));
     unicast_reply(app, cmd, buf, sizeof(len));
     break;
   }
@@ -354,7 +362,7 @@ void app_set_handles(app_t app, struct wifi_s *wifi,
 }
 
 void app_wifi_on_evt_cb(void *ctx, wifi_evt_t evt,
-                           const wifi_evt_data_t *data) {
+                        const wifi_evt_data_t *data) {
   app_t app = (app_t)ctx;
   if (!app) {
     return;
@@ -388,7 +396,7 @@ void app_ctrl_srv_on_cmd_cb(void *ctx, const app_cmd_t *cmd) {
   app_send_cmd(ctx, cmd, 100);
 }
 
-void app_ctrl_srv_on_evt_cb(void *ctx, const  app_evt_t *evt) {
+void app_ctrl_srv_on_evt_cb(void *ctx, const app_evt_t *evt) {
   app_post_event(ctx, evt);
 }
 
