@@ -31,8 +31,8 @@ void app_main(void) {
   }
 
   wifi_cfg_t wifi_cfg = {
-      .ssid = "",
-      .password = "",
+      .ssid = "UPC4608267",
+      .password = "VaysfpjbkcA8",
       .on_event = app_wifi_on_evt_cb,
       .user_ctx = app,
       .auto_reconnect = true,

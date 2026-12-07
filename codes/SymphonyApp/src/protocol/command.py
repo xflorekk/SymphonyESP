@@ -6,6 +6,20 @@ from typing import Any
 from ..models.enums import CommandId, Codec
 
 
+COMMAND_NAMES = {
+    CommandId.PLAY_TCP_STREAM: "play_tcp",
+    CommandId.PLAY_NET_RADIO: "play_radio",
+    CommandId.PLAY_I2S_DIN: "play_i2s",
+    CommandId.PLAY: "play",
+    CommandId.STOP: "stop",
+    CommandId.PAUSE: "pause",
+    CommandId.RESUME: "resume",
+    CommandId.SET_VOLUME: "set_vol",
+    CommandId.GET_STATUS: "status",
+    CommandId.GET_DIAG: "diag"
+}
+
+
 @dataclass
 class Command:
     cmd_id: CommandId
@@ -15,13 +29,17 @@ class Command:
 
     def to_dict(self) -> dict:
         return {
-            "cmd": self.cmd_id.name.lower(),
+            "cmd": COMMAND_NAMES[self.cmd_id],
             "id": self.req_id,
-            "args": self.args
+            **self.args
         }
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict())
+        return json.dumps(
+            self.to_dict(),
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
 
     def to_bytes(self) -> bytes:
         return (self.to_json() + "\n").encode("utf-8")
@@ -35,7 +53,11 @@ class Command:
         codec: Codec
     ) -> "Command":
 
-        if not host or len(host.encode("utf-8")) >= 64:
+        if (
+            not host
+            or "\x00" in host
+            or len(host.encode("utf-8")) >= 64
+        ):
             raise ValueError("Invalid host")
 
         if not 1 <= port <= 65535:
@@ -59,7 +81,11 @@ class Command:
         codec: Codec
     ) -> "Command":
 
-        if not url or len(url.encode("utf-8")) >= 256:
+        if (
+            not url
+            or "\x00" in url
+            or len(url.encode("utf-8")) >= 256
+        ):
             raise ValueError("Invalid URL length")
 
         return cls(
@@ -104,7 +130,7 @@ class Command:
         return cls(
             CommandId.SET_VOLUME,
             req_id,
-            {"volume": volume}
+            {"val": volume}
         )
 
     @classmethod

@@ -168,7 +168,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
   default:
     len = app_proto_serialize_err(NULL, APP_PROTO_ERR_UNKNOWN_CMD, buf,
                                   sizeof(buf));
-    unicast_reply(app, cmd, buf, sizeof(len));
+    unicast_reply(app, cmd, buf, len);
     break;
   }
 }

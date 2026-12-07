@@ -35,53 +35,38 @@ class Response:
         if not isinstance(payload, dict):
             raise ValueError("Expected a JSON object")
 
-        req_id = payload.get(
-            "id",
-            payload.get("req_id")
-        )
-
+        req_id = payload.get("id")
         status = payload.get("status")
-        raw_type = payload.get("type")
-
         data = payload.get("data", payload)
 
         if not isinstance(data, dict):
             data = payload
 
-        # Event message
         if "evt" in payload:
             response_type = ResponseType.EVENT
 
-        # Error response
-        elif status in ("err", "error"):
+        elif status == "err":
             response_type = ResponseType.ERROR
 
-        # Device status response
         elif (
-            raw_type == "status"
-            or "app_state" in data
+            status == "ok"
+            and "state" in data
+            and "fmt" in data
+            and "vol" in data
         ):
             response_type = ResponseType.STATUS
 
-        # Diagnostics response
         elif (
-            raw_type == "diag"
-            or "cmd_cnt" in data
-            or "err_cnt" in data
-            or "evt_cnt" in data
+            status == "ok"
+            and any(
+                key in data
+                for key in ("cmd_cnt", "evt_cnt", "err_cnt")
+            )
         ):
             response_type = ResponseType.DIAG
 
-        # Command acknowledgement
-        elif status == "ok" or raw_type == "ack":
+        elif status == "ok":
             response_type = ResponseType.ACK
-
-        # Alternative response format
-        elif raw_type == "event":
-            response_type = ResponseType.EVENT
-
-        elif raw_type == "error":
-            response_type = ResponseType.ERROR
 
         else:
             response_type = ResponseType.UNKNOWN
@@ -105,18 +90,17 @@ class Response:
         if self.response_type != ResponseType.STATUS:
             raise ValueError("Response is not a status")
 
-        tcp = self.data["tcp_stream"]
-        radio = self.data["net_radio"]
-        audio_format = self.data["format"]
-        audio = self.data["audio"]
+        tcp = self.data["tcp"]
+        radio = self.data["radio"]
+        audio_format = self.data["fmt"]
 
         return DeviceStatus(
             app_state=self._parse_enum(
                 AppState,
-                self.data["app_state"]
+                self.data["state"]
             ),
 
-            volume=audio["volume"],
+            volume=self.data["vol"],
 
             tcp_stream=TcpStreamStatus(
                 active=tcp["active"],
@@ -138,16 +122,20 @@ class Response:
             ),
 
             audio_format=AudioFormat(
-                sample_rate=audio_format["sample_rate"],
-                channels=audio_format["channels"],
+                sample_rate=audio_format["rate"],
+                channels=audio_format["ch"],
                 bits=audio_format["bits"]
             ),
 
-            uptime_ms=self.data["uptime_ms"]
+            uptime_ms=self.data["uptime"]
         )
 
     def is_success(self) -> bool:
-        return self.response_type == ResponseType.ACK
+        return self.response_type in (
+            ResponseType.ACK,
+            ResponseType.STATUS,
+            ResponseType.DIAG
+        )
 
     def is_error(self) -> bool:
         return self.response_type == ResponseType.ERROR

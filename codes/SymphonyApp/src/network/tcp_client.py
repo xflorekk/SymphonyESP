@@ -158,6 +158,8 @@ class TCPClient:
                     self.on_disconnect()
 
     def _handle_message(self, message: str) -> None:
+        print(f"RAW RX: {message!r}")
+
         try:
             response = Response.from_json(message)
 
@@ -166,4 +168,8 @@ class TCPClient:
 
         except (ValueError, KeyError, TypeError) as error:
             if self.on_error:
-                self.on_error(error)
+                self.on_error(
+                    ValueError(
+                        f"{error} | RAW RX: {message!r}"
+                    )
+                )
