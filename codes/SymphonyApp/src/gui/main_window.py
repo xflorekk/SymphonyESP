@@ -888,6 +888,27 @@ class MainWindow(QMainWindow):
             self.audio_server is not None
         )
 
+        # Commands not implemented in the current ESP32 firmware.
+        for button in (
+            self.play_button,
+            self.i2s_button,
+            self.diag_button
+        ):
+            button.setEnabled(False)
+            button.setToolTip(
+                "Not implemented in ESP32 firmware"
+            )
+
+        self.pause_button.setToolTip(
+            "Pause active playback"
+        )
+        self.resume_button.setToolTip(
+            "Resume paused playback"
+        )
+        self.local_play_button.setToolTip(
+            "Start the audio server and request playback on ESP32"
+        )
+
     # ==================================================
     # SSDP discovery
     # ==================================================
