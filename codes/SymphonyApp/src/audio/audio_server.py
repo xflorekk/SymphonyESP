@@ -1,3 +1,4 @@
+import select
 import socket
 import threading
 
@@ -218,7 +219,8 @@ class AudioServer:
 
                     self._client_socket = client
 
-                client.settimeout(0.5)
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client.settimeout(5.0)
 
                 try:
 

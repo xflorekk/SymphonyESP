@@ -100,22 +100,25 @@ static bool send_all_blocking(struct asrc_tcp_ctx *s, const uint8_t *buf,
     }
     if (esp_timer_get_time() >= deadline_us) {
       s->diag.timeout_cnt++;
+      ASRC_LOGE("send timeout at offset=%lu (%u/%u B)",
+                (unsigned long)s->cur_offset, (unsigned)sent, (unsigned)len);
       return false;
     }
 
     ssize_t n = send(s->sock_fd, buf + sent, len - sent, 0);
     if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
         continue;
       }
       s->diag.sock_err_cnt++;
+      ASRC_LOGE("send error errno=%d at offset=%lu", errno,
+                (unsigned long)s->cur_offset);
       return false;
     }
     if (n == 0) {
       s->diag.sock_err_cnt++;
+      ASRC_LOGE("send returned 0 (peer closed) at offset=%lu",
+                (unsigned long)s->cur_offset);
       return false;
     }
     sent += (size_t)n;
@@ -135,22 +138,25 @@ static bool recv_all_blocking(struct asrc_tcp_ctx *s, uint8_t *buf, size_t len,
     }
     if (esp_timer_get_time() >= deadline_us) {
       s->diag.timeout_cnt++;
+      ASRC_LOGE("recv timeout at offset=%lu (%u/%u B)",
+                (unsigned long)s->cur_offset, (unsigned)got, (unsigned)len);
       return false;
     }
 
     ssize_t n = recv(s->sock_fd, buf + got, len - got, 0);
     if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
         continue;
       }
       s->diag.sock_err_cnt++;
+      ASRC_LOGE("recv error errno=%d at offset=%lu", errno,
+                (unsigned long)s->cur_offset);
       return false;
     }
     if (n == 0) {
       s->diag.sock_err_cnt++;
+      ASRC_LOGE("Peer closed socket (EOF without DCHK 0) at offset=%lu",
+                (unsigned long)s->cur_offset);
       return false;
     }
     got += (size_t)n;
@@ -182,6 +188,9 @@ static bool connect_with_timeout(struct asrc_tcp_ctx *s) {
 
   int nodelay = 1;
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+  int keepalive = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
 
   int flags = fcntl(fd, F_GETFL, 0);
   (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -301,7 +310,9 @@ static bool tcp_src_open(void *ctx) {
   return true;
 }
 
-static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
+#define ASRC_TCP_MAX_CHUNK_RETRIES 3U
+
+static bool fetch_chunk_once(struct asrc_tcp_ctx *s, bool *out_eos) {
   *out_eos = false;
 
   if (s->total_len > 0U && s->cur_offset >= s->total_len) {
@@ -336,8 +347,7 @@ static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
     return false;
   }
 
-  uint32_t hdr_rtt_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000LL);
-  s->diag.last_rtt_ms = hdr_rtt_ms;
+  s->diag.last_rtt_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000LL);
 
   uint32_t magic = read_be32(&resp_hdr[0]);
   uint32_t payload_len = read_be32(&resp_hdr[4]);
@@ -388,6 +398,35 @@ static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
   s->rx_buf_pos = 0;
   s->rx_buf_len = payload_len;
   return true;
+}
+
+static bool fetch_next_chunk(struct asrc_tcp_ctx *s, bool *out_eos) {
+  for (uint32_t attempt = 0; attempt <= ASRC_TCP_MAX_CHUNK_RETRIES; ++attempt) {
+    if (attempt > 0U) {
+      if (atomic_load(&s->abort_req)) {
+        return false;
+      }
+      ASRC_LOGW("Reconnecting stream at offset=%lu (retry %lu/%lu)",
+                (unsigned long)s->cur_offset, (unsigned long)attempt,
+                (unsigned long)ASRC_TCP_MAX_CHUNK_RETRIES);
+      close_socket_fd(s, false);
+      vTaskDelay(pdMS_TO_TICKS(100));
+      if (atomic_load(&s->abort_req) || !connect_with_timeout(s)) {
+        continue;
+      }
+      s->is_open = true;
+      s->diag.is_connected = true;
+    }
+
+    if (fetch_chunk_once(s, out_eos)) {
+      return true;
+    }
+    if (atomic_load(&s->abort_req)) {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 static bool tcp_src_read(void *ctx, void *dst, size_t max_len, size_t *out_got,

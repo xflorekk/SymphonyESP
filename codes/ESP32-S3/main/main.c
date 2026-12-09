@@ -24,10 +24,10 @@ static const char *TAG = "main";
  * 1. Konfiguracja sprzętowa I2S TX (dostosuj piny do swojej płytki ESP32-S3)
  * ==================================================================== */
 #define I2S_TX_PORT I2S_NUM_0
-#define I2S_TX_MCLK_PIN 4
-#define I2S_TX_BCLK_PIN 5
+#define I2S_TX_MCLK_PIN 7
+#define I2S_TX_BCLK_PIN 4
 #define I2S_TX_WS_PIN 6
-#define I2S_TX_DOUT_PIN 7
+#define I2S_TX_DOUT_PIN 5
 
 /* ====================================================================
  * 2. Uchwyty podsystemów
@@ -141,9 +141,9 @@ void app_main(void) {
 
   /* 5. Źródło strumienia TCP (PULL GCHK/DCHK, bufor RX w PSRAM) */
   asrc_tcp_cfg_t src_tcp_cfg = {
-      .chunk_bytes = ASRC_TCP_DEFAULT_CHUNK_BYTES,
+      .chunk_bytes = 8192,
       .connect_timeout_ms = ASRC_TCP_DEFAULT_CONN_TMO_MS,
-      .chunk_timeout_ms = ASRC_TCP_DEFAULT_RESP_TMO_MS,
+      .chunk_timeout_ms = 3000U,
       .poll_step_ms = ASRC_TCP_DEFAULT_POLL_MS,
   };
   if (asrc_tcp_init(&src_tcp_storage, &src_tcp_cfg, &src_tcp) != ASRC_TCP_OK) {
