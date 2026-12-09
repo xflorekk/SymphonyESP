@@ -8,7 +8,6 @@
 #include "pipe.h"
 #include "pipe_priv.h"
 
-
 #include <esp_memory_utils.h>
 #include <string.h>
 
@@ -231,15 +230,13 @@ static pipe_err_t bind_source_from_cfg(pipe_t p, const pipe_src_cfg_t *cfg,
   switch (cfg->src_id) {
   case PIPE_SRC_TCP_STREAM: {
     if (!p->src_tcp || cfg->args.tcp_stream.host[0] == '\0' ||
-        cfg->args.tcp_stream.port == 0U ||
-        cfg->args.tcp_stream.port > UINT16_MAX) {
+        cfg->args.tcp_stream.port == 0U) {
       return PIPE_ERR_INVALID_ARG;
     }
 
     asrc_tcp_err_t terr = asrc_tcp_set_target(
-        p->src_tcp, cfg->args.tcp_stream.host,
-        (uint16_t)cfg->args.tcp_stream.port, cfg->args.tcp_stream.total_bytes,
-        cfg->args.tcp_stream.start_offset);
+        p->src_tcp, cfg->args.tcp_stream.host, cfg->args.tcp_stream.port,
+        cfg->args.tcp_stream.total_bytes, cfg->args.tcp_stream.start_offset);
     if (terr != ASRC_TCP_OK) {
       PIPE_LOGE("asrc_tcp_set_target failed (%d)", (int)terr);
       return PIPE_ERR_FAIL;

@@ -11,9 +11,10 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdbool.h>
+
 
 #define APP_HOST_MAX_LEN 64
 #define APP_URL_MAX_LEN 256
@@ -86,6 +87,10 @@ typedef enum {
   //
   APP_EVT_AUDIO_VOLUME_CHANGED,
   APP_EVT_AUDIO_SOURCE_CHANGED,
+  APP_EVT_AUDIO_EOS,
+  APP_EVT_AUDIO_ERROR,
+  APP_EVT_AUDIO_FORMAT_CHANGED,
+  APP_EVT_AUDIO_STATE_CHANGED,
 } app_evt_id_t;
 
 typedef enum {

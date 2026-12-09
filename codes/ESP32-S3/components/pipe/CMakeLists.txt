@@ -11,4 +11,5 @@ idf_component_register(
         ai2s
         adec
         asrc
+        esp_mm
 )
