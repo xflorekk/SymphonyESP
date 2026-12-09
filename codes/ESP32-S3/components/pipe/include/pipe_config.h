@@ -1,6 +1,6 @@
 /**
- * @file PIPE_config.h
- * @brief Configuration and default values for PIPE component
+ * @file pipe_config.h
+ * @brief Konfiguracja i wartości domyślne komponentu PIPE.
  */
 
 #ifndef PIPE_CONFIG_H
@@ -89,7 +89,7 @@
 #define PIPE_DEC_TASK_PRIO 5
 #endif
 #ifndef PIPE_DEC_TASK_STACK
-#define PIPE_DEC_TASK_STACK 20480U /* Wymagane przez dekoder FLAC */
+#define PIPE_DEC_TASK_STACK 20480U
 #endif
 
 #ifndef PIPE_OUT_TASK_CORE
@@ -103,7 +103,7 @@
 #endif
 
 /* ====================================================================
- * 5. Domyślne rozmiary buforów, ramek i kolejek
+ * 5. Domyślne rozmiary buforów, ramek, kolejek i timeoutów
  * ==================================================================== */
 #ifndef PIPE_DEFAULT_CMP_BUF_BYTES
 #define PIPE_DEFAULT_CMP_BUF_BYTES (256U * 1024U)
@@ -117,14 +117,12 @@
 #define PIPE_DEFAULT_PREBUF_BYTES (32U * 1024U)
 #endif
 
-/* Maksymalny rozmiar jednej ramki PCM po konwersji do 32-bit
- * (FLAC 24-bit / 96 kHz stereo: 8192 próbek * 2 ch * 4 B = 65 536 B) */
+/* Maksymalny rozmiar pojedynczej ramki PCM po konwersji do 32-bit */
 #ifndef PIPE_MAX_PCM_FRAME_BYTES
 #define PIPE_MAX_PCM_FRAME_BYTES 65536U
 #endif
 
-/* Bufor pomocniczy w PSRAM do sklejania pojedynczej ramki skompresowanej
- * rozciętej na fizycznej granicy pierścienia buf_cmp */
+/* Bufor pomocniczy w PSRAM do sklejania ramki rozciętej na granicy buf_cmp */
 #ifndef PIPE_SEAM_BUF_BYTES
 #define PIPE_SEAM_BUF_BYTES (32U * 1024U)
 #endif
@@ -142,21 +140,12 @@
 #define PIPE_WAIT_TIMEOUT_MS 10U
 #endif
 
-/* Domyślna konfiguracja DMA i zegara dla wyjścia I2S TX */
-#ifndef PIPE_DEFAULT_I2S_PORT
-#define PIPE_DEFAULT_I2S_PORT I2S_NUM_0
+#ifndef PIPE_STAGE_CTRL_TIMEOUT_MS
+#define PIPE_STAGE_CTRL_TIMEOUT_MS 500U
 #endif
 
-#ifndef PIPE_DEFAULT_I2S_RATE
-#define PIPE_DEFAULT_I2S_RATE 44100U
-#endif
-
-#ifndef PIPE_DEFAULT_DMA_BUF_COUNT
-#define PIPE_DEFAULT_DMA_BUF_COUNT 8U
-#endif
-
-#ifndef PIPE_DEFAULT_DMA_BUF_LEN
-#define PIPE_DEFAULT_DMA_BUF_LEN 256U
+#ifndef PIPE_API_CMD_TIMEOUT_MS
+#define PIPE_API_CMD_TIMEOUT_MS 5000U
 #endif
 
 #endif /* PIPE_CONFIG_H */
