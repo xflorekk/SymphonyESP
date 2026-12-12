@@ -38,6 +38,7 @@ typedef enum {
 
 typedef struct {
   pipe_msg_type_t type;
+  uint32_t session_id;
   pipe_src_cfg_t src_cfg;
   adec_info_t info;
   pipe_err_t err;
@@ -134,6 +135,7 @@ static void stage_evt_cb(pipe_t p, const pipe_stage_evt_t *evt) {
   }
 
   pipe_msg_t msg = {0};
+  msg.session_id = atomic_load(&p->session_id);
   msg.err = evt->err;
   msg.info = evt->info;
 
@@ -181,6 +183,7 @@ static bool validate_raw_pcm_cfg(const ai2s_audio_cfg_t *cfg) {
  * ==================================================================== */
 
 static void cleanup_active_stream(pipe_t p) {
+  atomic_fetch_add(&p->session_id, 1U);
   /* 1. Natychmiastowe przerwanie blokującego I/O przed parkowaniem etapów */
   if (p->src_opened && p->cur_src.id == PIPE_SRC_TCP_STREAM && p->src_tcp) {
     asrc_tcp_abort(p->src_tcp);
@@ -325,6 +328,7 @@ static pipe_err_t handle_cmd_play(pipe_t p, const pipe_src_cfg_t *cfg) {
     }
   }
 
+  atomic_fetch_add(&p->session_id, 1U);
   if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
     PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
     memset(&p->cur_src, 0, sizeof(p->cur_src));
@@ -528,24 +532,38 @@ static void pipe_ctrl_task(void *arg) {
       break;
 
     case PIPE_MSG_EVT_PREBUF_DONE:
-      handle_evt_prebuf_done(p);
+      if (msg.session_id == atomic_load(&p->session_id)) {
+        handle_evt_prebuf_done(p);
+      }
       break;
 
     case PIPE_MSG_EVT_FORMAT_CHANGED:
-      p->cur_info = msg.info;
-      emit_app_event(p, PIPE_EVT_FORMAT_CHANGED, PIPE_OK, &p->cur_info);
+      if (msg.session_id == atomic_load(&p->session_id)) {
+        p->cur_info = msg.info;
+        emit_app_event(p, PIPE_EVT_FORMAT_CHANGED, PIPE_OK, &p->cur_info);
+      }
       break;
 
     case PIPE_MSG_EVT_PLAYBACK_DONE:
-      handle_evt_playback_done(p);
+      if (msg.session_id == atomic_load(&p->session_id)) {
+        handle_evt_playback_done(p);
+      }
       break;
 
     case PIPE_MSG_EVT_SRC_ERROR:
-      handle_evt_error(p, msg.err, false);
+      if (msg.session_id == atomic_load(&p->session_id)) {
+        handle_evt_error(p, msg.err, false);
+      } else {
+        PIPE_LOGD("Ignored stale SRC_ERROR (gen=%lu != %lu)",
+                  (unsigned long)msg.session_id,
+                  (unsigned long)atomic_load(&p->session_id));
+      }
       break;
 
     case PIPE_MSG_EVT_DEC_ERROR:
-      handle_evt_error(p, msg.err, true);
+      if (msg.session_id == atomic_load(&p->session_id)) {
+        handle_evt_error(p, msg.err, true);
+      }
       break;
     }
 
@@ -570,8 +588,8 @@ static pipe_err_t send_sync_cmd(pipe_t p, pipe_msg_t *msg) {
 
   xSemaphoreTake(p->cmd_ack_sem, 0);
 
-  pipe_err_t cmd_res = PIPE_ERR_FAIL;
-  msg->out_err = &cmd_res;
+  p->sync_cmd_res = PIPE_ERR_FAIL;
+  msg->out_err = &p->sync_cmd_res;
 
   if (xQueueSend(p->msg_queue, msg, pdMS_TO_TICKS(PIPE_API_CMD_TIMEOUT_MS)) !=
       pdTRUE) {
@@ -585,10 +603,10 @@ static pipe_err_t send_sync_cmd(pipe_t p, pipe_msg_t *msg) {
     return PIPE_ERR_TIMEOUT;
   }
 
+  pipe_err_t res = p->sync_cmd_res;
   xSemaphoreGive(p->api_mutex);
-  return cmd_res;
+  return res;
 }
-
 /* ====================================================================
  * 6. Publiczne API z pipe.h
  * ==================================================================== */
@@ -650,6 +668,7 @@ pipe_err_t pipe_init(pipe_handle_storage_t *storage, const pipe_cfg_t *cfg,
   atomic_init(&p->prebuf_ready, false);
   atomic_init(&p->fmt_change_pending, false);
   atomic_init(&p->pcm_underruns, 0);
+  atomic_init(&p->session_id, 0U);
 
   p->magic = PIPE_CTX_MAGIC;
 

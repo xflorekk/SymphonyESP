@@ -76,17 +76,21 @@ void pipe_in_task(void *arg) {
 
     if (!ok) {
       abuf_write_commit(target_buf, 0U);
+      bool was_running =
+          ((xEventGroupGetBits(p->stage_eg) & PIPE_BIT_IN_RUN) != 0U);
       xEventGroupClearBits(p->stage_eg, PIPE_BIT_IN_RUN);
       xEventGroupSetBits(p->stage_eg, PIPE_BIT_IN_ACK_STOP);
 
-      PIPE_LOGE("Source '%s' read error",
-                p->cur_src.name ? p->cur_src.name : "unnamed");
-      if (p->on_stage_evt) {
-        pipe_stage_evt_t evt = {
-            .type = PIPE_STAGE_EVT_SRC_ERROR,
-            .err = PIPE_ERR_FAIL,
-        };
-        p->on_stage_evt(p, &evt);
+      if (was_running) {
+        PIPE_LOGE("Source '%s' read error",
+                  p->cur_src.name ? p->cur_src.name : "unnamed");
+        if (p->on_stage_evt) {
+          pipe_stage_evt_t evt = {
+              .type = PIPE_STAGE_EVT_SRC_ERROR,
+              .err = PIPE_ERR_FAIL,
+          };
+          p->on_stage_evt(p, &evt);
+        }
       }
       continue;
     }

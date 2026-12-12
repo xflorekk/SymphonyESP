@@ -114,6 +114,8 @@ struct pipe_s {
   _Atomic bool input_eos;
   _Atomic bool decode_eos;
   _Atomic bool prebuf_ready;
+  atomic_uint_fast32_t session_id;
+  pipe_err_t sync_cmd_res;
 
   /* Przekazanie zmiany formatu z DEC do OUT */
   _Atomic bool fmt_change_pending;
