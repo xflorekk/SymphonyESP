@@ -1,0 +1,15 @@
+idf_component_register(
+    SRCS        
+        "pipe_ctrl.c"
+        "pipe_in.c"
+        "pipe_dec.c"
+        "pipe_out.c" 
+    INCLUDE_DIRS 
+        "include"
+    REQUIRES     
+        abuf
+        ai2s
+        adec
+        asrc
+        esp_mm
+)

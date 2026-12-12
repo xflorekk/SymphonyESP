@@ -1,0 +1,17 @@
+idf_component_register(
+    SRCS
+        "main.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        app
+        wifi
+        ctrl
+        abuf
+        adec
+        ai2s
+        asrc
+        pipe
+        nvs_flash
+        esp_driver_gpio
+)

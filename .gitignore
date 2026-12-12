@@ -65,3 +65,6 @@ Desktop.ini
 .venv/
 __pycache__/
 *.pyc
+
+# ESP-IDF
+sdkconfig
