@@ -141,9 +141,9 @@ void app_main(void) {
 
   /* 5. Źródło strumienia TCP (PULL GCHK/DCHK, bufor RX w PSRAM) */
   asrc_tcp_cfg_t src_tcp_cfg = {
-      .chunk_bytes = 8192,
-      .connect_timeout_ms = ASRC_TCP_DEFAULT_CONN_TMO_MS,
-      .chunk_timeout_ms = 3000U,
+      .chunk_bytes = 8192U,
+      .connect_timeout_ms = 6000U,
+      .chunk_timeout_ms = 12000U,
       .poll_step_ms = ASRC_TCP_DEFAULT_POLL_MS,
   };
   if (asrc_tcp_init(&src_tcp_storage, &src_tcp_cfg, &src_tcp) != ASRC_TCP_OK) {
@@ -161,7 +161,7 @@ void app_main(void) {
       .i2s_rx = NULL,
       .cmp_buf_bytes = PIPE_DEFAULT_CMP_BUF_BYTES,
       .pcm_buf_bytes = PIPE_DEFAULT_PCM_BUF_BYTES,
-      .prebuffer_bytes = PIPE_DEFAULT_PREBUF_BYTES,
+      .prebuffer_bytes = 8192U,
       .on_evt = app_pipe_on_evt_cb,
       .user_ctx = app,
   };
