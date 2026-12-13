@@ -1,2 +1,9 @@
-idf_component_register(SRCS "ESP32-WROOM.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(
+    SRCS
+        "main.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        abt
+        nvs_flash
+)
