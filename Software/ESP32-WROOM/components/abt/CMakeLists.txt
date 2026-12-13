@@ -1,0 +1,10 @@
+idf_component_register(
+    SRCS 
+        "abt.c"
+    INCLUDE_DIRS 
+        "include"
+    REQUIRES 
+        freertos
+        esp_event 
+        bt
+)
