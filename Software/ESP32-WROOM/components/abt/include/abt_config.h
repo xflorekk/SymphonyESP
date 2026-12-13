@@ -22,7 +22,12 @@
 
 #endif
 
+/* Defaults*/
+
 #define ABT_DEVICE_NAME_MAX_LEN 64
 #define ABT_METADATA_MAX_LEN 64
+
+#define ABT_DEFAULT_AUDIO_CHANNELS 2
+#define ABT_DEFAULT_AUDIO_BITS 16
 
 #endif /* ABT_CONFIG_H */

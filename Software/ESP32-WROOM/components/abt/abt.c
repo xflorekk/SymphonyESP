@@ -4,6 +4,7 @@
 #include "abt.h"
 #include "abt_config.h"
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,8 @@ struct abt_s {
   _Atomic abt_a2dp_state_t a2dp_state;
   _Atomic abt_a2dp_audio_state_t a2dp_audio_state;
   _Atomic bool started;
+
+  uint8_t tl;
 };
 
 _Static_assert(sizeof(struct abt_s) <= ABT_STORAGE_SIZE,
@@ -49,6 +52,15 @@ static void set_a2dp_audio_state(abt_t bt, abt_a2dp_audio_state_t new) {
   if (old != new) {
     ABT_LOGI("a2dp audio state: %d -> %d", old, new);
   }
+}
+
+static void set_scan_mode(abt_t bt, esp_bt_connection_mode_t c_mode,
+                          esp_bt_discovery_mode_t d_mode) {
+  if (!bt) {
+    return;
+  }
+  // should modes be added to abt_s ???
+  esp_bt_gap_set_scan_mode(c_mode, d_mode);
 }
 
 /* BLUETOOTH CALLBACKS */
@@ -85,28 +97,88 @@ static void on_a2d_event_cb(esp_a2d_cb_event_t a2d_event,
 
   switch (a2d_event) {
   case ESP_A2D_CONNECTION_STATE_EVT: {
+    abt_event_t event;
     switch (param->conn_stat.state) {
-    case ESP_A2D_CONNECTION_STATE_CONNECTING:
+    case ESP_A2D_CONNECTION_STATE_CONNECTING: {
+      set_a2dp_state(s_bt, ABT_A2DP_STATE_CONNECTING);
+      event.evt_id = ABT_EVENT_BT_CONNECTING;
       break;
-
-    case ESP_A2D_CONNECTION_STATE_CONNECTED:
+    }
+    case ESP_A2D_CONNECTION_STATE_CONNECTED: {
+      set_a2dp_state(s_bt, ABT_A2DP_STATE_CONNECTED);
+      event.evt_id = ABT_EVENT_BT_CONNECTED;
       break;
-
-    case ESP_A2D_CONNECTION_STATE_DISCONNECTING:
+    }
+    case ESP_A2D_CONNECTION_STATE_DISCONNECTING: {
+      set_a2dp_state(s_bt, ABT_A2DP_STATE_DISCONNECTING);
+      event.evt_id = ABT_EVENT_BT_DISCONNECTING;
       break;
-
-    case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
+    }
+    case ESP_A2D_CONNECTION_STATE_DISCONNECTED: {
+      set_a2dp_state(s_bt, ABT_A2DP_STATE_DISCONNECTED);
+      event.evt_id = ABT_EVENT_BT_DISCONNECTED;
       break;
+    }
+    }
+    if (s_bt->cfg.on_event) {
+      s_bt->cfg.on_event(s_bt->cfg.event_ctx, &event);
     }
     break;
   }
-  case ESP_A2D_AUDIO_CFG_EVT:
-    // what config ???
-    break;
+  case ESP_A2D_AUDIO_CFG_EVT: {
+    // what config ??? only sample rate??? channels/bits?
 
-  case ESP_A2D_AUDIO_STATE_EVT:
-    break;
+    esp_a2d_cie_sbc_t *sbc = &param->audio_cfg.mcc.cie.sbc_info;
 
+    uint32_t sample_rate = 44100;
+    if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_48K) {
+      sample_rate = 48000;
+    } else if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_44K) {
+      sample_rate = 44100;
+    } else if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_32K) {
+      sample_rate = 32000;
+    } else if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_16K) {
+      sample_rate = 16000;
+    }
+
+    uint8_t channels = (sbc->ch_mode == ESP_A2D_SBC_CIE_CH_MODE_MONO) ? 1 : 2;
+
+    s_bt->audio.sample_rate = sample_rate;
+    s_bt->audio.channels = channels;
+    s_bt->audio.bits = ABT_DEFAULT_AUDIO_BITS;
+
+    abt_event_t event = {
+        .evt_id = ABT_EVENT_AUDIO_FORMAT_CHANGED,
+        .args.audio = s_bt->audio,
+    };
+    if (s_bt->cfg.on_event) {
+      s_bt->cfg.on_event(s_bt->cfg.event_ctx, &event);
+    }
+    break;
+  }
+  case ESP_A2D_AUDIO_STATE_EVT: {
+    abt_event_t event = {0};
+    switch (param->audio_stat.state) {
+    case ESP_A2D_AUDIO_STATE_STARTED:
+      set_a2dp_audio_state(s_bt, ABT_A2DP_AUDIO_STATE_STREAMING);
+      event.evt_id = ABT_EVENT_AUDIO_STREAM_STARTED;
+      break;
+
+    case ESP_A2D_AUDIO_STATE_SUSPEND:
+      set_a2dp_audio_state(s_bt, ABT_A2DP_AUDIO_STATE_IDLE);
+      event.evt_id = ABT_EVENT_AUDIO_STREAM_STOPPED;
+      break;
+
+    default:
+      set_a2dp_audio_state(s_bt, ABT_A2DP_AUDIO_STATE_IDLE);
+      event.evt_id = ABT_EVENT_AUDIO_STREAM_STOPPED;
+      break;
+    }
+    if (s_bt->cfg.on_event) {
+      s_bt->cfg.on_event(s_bt->cfg.event_ctx, &event);
+    }
+    break;
+  }
   default:
     break;
   }
@@ -183,6 +255,7 @@ abt_err_t abt_init(abt_handle_storage_t *storage, const abt_cfg_t *cfg,
   bt->gap_state = ABT_GAP_STATE_GENERAL_DISCOVERABLE;
   bt->a2dp_state = ABT_A2DP_STATE_DISCONNECTED;
   bt->a2dp_audio_state = ABT_A2DP_AUDIO_STATE_IDLE;
+  bt->tl = 0;
 
   s_bt = bt;
   *out = bt;
@@ -295,5 +368,81 @@ abt_err_t abt_get_metadata(abt_t bt, abt_metadata_t *out) {
     return ABT_ERR_INVALID_ARG;
   }
   *out = bt->meta;
+  return ABT_OK;
+}
+
+abt_err_t abt_avrc_ct_volume_cmd(abt_t bt, uint8_t vol_per) {
+  if (!bt) {
+    return ABT_ERR_INVALID_ARG;
+  }
+
+  uint8_t vol_abs = vol_per * 127 / 100;
+  bt->tl++;
+  if (esp_avrc_ct_send_set_absolute_volume_cmd(bt->tl, vol_abs) != ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+  return ABT_OK;
+}
+
+abt_err_t abt_avrc_ct_play_cmd(abt_t bt) {
+  if (!bt) {
+    return ABT_ERR_INVALID_ARG;
+  }
+
+  bt->tl++;
+  if (esp_avrc_ct_send_passthrough_cmd(bt->tl, ESP_AVRC_PT_CMD_PLAY,
+                                       ESP_AVRC_PT_CMD_STATE_PRESSED) !=
+      ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+  bt->tl++;
+  if (esp_avrc_ct_send_passthrough_cmd(bt->tl, ESP_AVRC_PT_CMD_PLAY,
+                                       ESP_AVRC_PT_CMD_STATE_RELEASED) !=
+      ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+
+  return ABT_OK;
+}
+
+abt_err_t abt_avrc_ct_pause_cmd(abt_t bt) {
+  if (!bt) {
+    return ABT_ERR_INVALID_ARG;
+  }
+
+  bt->tl++;
+  if (esp_avrc_ct_send_passthrough_cmd(bt->tl, ESP_AVRC_PT_CMD_PAUSE,
+                                       ESP_AVRC_PT_CMD_STATE_PRESSED) !=
+      ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+  bt->tl++;
+  if (esp_avrc_ct_send_passthrough_cmd(bt->tl, ESP_AVRC_PT_CMD_PAUSE,
+                                       ESP_AVRC_PT_CMD_STATE_RELEASED) !=
+      ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+
+  return ABT_OK;
+}
+
+abt_err_t abt_avrc_ct_stop_cmd(abt_t bt) {
+  if (!bt) {
+    return ABT_ERR_INVALID_ARG;
+  }
+
+  bt->tl++;
+  if (esp_avrc_ct_send_passthrough_cmd(bt->tl, ESP_AVRC_PT_CMD_STOP,
+                                       ESP_AVRC_PT_CMD_STATE_PRESSED) !=
+      ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+  bt->tl++;
+  if (esp_avrc_ct_send_passthrough_cmd(bt->tl, ESP_AVRC_PT_CMD_STOP,
+                                       ESP_AVRC_PT_CMD_STATE_RELEASED) !=
+      ESP_OK) {
+    return ABT_ERR_FAIL;
+  }
+
   return ABT_OK;
 }

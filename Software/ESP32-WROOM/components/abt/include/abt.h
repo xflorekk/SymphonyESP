@@ -51,7 +51,9 @@ typedef enum {
   ABT_EVENT_AUDIO_STREAM_STOPPED,
   //
   ABT_EVENT_BT_CONNECTED,
+  ABT_EVENT_BT_CONNECTING,
   ABT_EVENT_BT_DISCONNECTED,
+  ABT_EVENT_BT_DISCONNECTING,
 } abt_event_id_t;
 
 typedef struct {
@@ -104,6 +106,17 @@ abt_err_t abt_get_diag(abt_t bt, abt_diag_t *out);
 abt_err_t abt_reset_diag(abt_t bt);
 
 abt_err_t abt_get_metadata(abt_t bt, abt_metadata_t *out);
+
+/* ESP32 as AVRCP Controller (CT) - API for sending commands to connected device
+ * (TG)
+ */
+abt_err_t abt_avrc_ct_volume_cmd(abt_t bt);
+
+abt_err_t abt_avrc_ct_play_cmd(abt_t bt);
+
+abt_err_t abt_avrc_ct_pause_cmd(abt_t bt);
+
+abt_err_t abt_avrc_ct_stop_cmd(abt_t bt);
 
 #ifdef __cplusplus
 }
