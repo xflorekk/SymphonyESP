@@ -111,7 +111,7 @@ abt_err_t abt_get_metadata(abt_t bt, abt_metadata_t *out);
 /* ESP32 as AVRCP Controller (CT) - API for sending commands to connected device
  * (TG)
  */
-abt_err_t abt_avrc_ct_volume_cmd(abt_t bt);
+abt_err_t abt_avrc_ct_volume_cmd(abt_t bt, uint8_t vol_per);
 
 abt_err_t abt_avrc_ct_play_cmd(abt_t bt);
 
