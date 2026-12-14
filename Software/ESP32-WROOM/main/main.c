@@ -50,7 +50,7 @@ void app_main(void) {
           },
       .gpio_cfg =
           {
-              .mclk_gpio = 0,
+              .mclk_gpio = -1,
               .bclk_gpio = 21,
               .ws_gpio = 18,
               .dout_gpio = 19,
