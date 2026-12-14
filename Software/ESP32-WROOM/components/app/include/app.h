@@ -31,7 +31,7 @@ typedef enum {
 } app_err_t;
 
 typedef struct {
-  struct abt_s *abt;
+  abt_t abt;
 } app_cfg_t;
 
 app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
