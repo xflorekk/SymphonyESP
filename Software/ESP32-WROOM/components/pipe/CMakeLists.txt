@@ -1,0 +1,11 @@
+idf_component_register(
+    SRCS 
+        "pipe.c"
+    INCLUDE_DIRS 
+        "include"
+    REQUIRES 
+        freertos
+        abt
+        abuf
+        ai2s
+)

@@ -6,5 +6,8 @@ idf_component_register(
     REQUIRES
         abt
         app
+        abuf
+        ai2s
+        pipe
         nvs_flash
 )
