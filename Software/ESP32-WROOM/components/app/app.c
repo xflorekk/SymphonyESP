@@ -65,27 +65,81 @@ static bool meta_complete(const app_status_t *s) {
 static void handle_cmd(app_t app, const app_cmd_t *cmd) {
   switch (cmd->id) {
   case APP_CMD_PLAY: {
+    if (!app->cfg.pipe) {
+      APP_LOGE("play: no pipe configured");
+      break;
+    }
+    if (app->status.format.sample_rate == 0 || app->status.format.bits == 0 ||
+        app->status.format.channels == 0) {
+      APP_LOGW("play: format not set yet, ignoring");
+      break;
+    }
+
+    pipe_format_t fmt = {
+        .sample_rate = app->status.format.sample_rate,
+        .bits = app->status.format.bits,
+        .channels = app->status.format.channels,
+    };
+    pipe_err_t perr = pipe_cmd_play(app->cfg.pipe, &fmt);
+    if (perr != PIPE_OK) {
+      APP_LOGE("pipe_cmd_play failed: %s", pipe_err_to_str(perr));
+      break;
+    }
+
     set_app_state(app, APP_STATE_RUNNING);
     app_evt_t e = {.id = APP_EVT_AUDIO_STATE_CHANGED,
                    .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
     app_post_evt(app, &e);
-    APP_LOGI("Play!");
+    APP_LOGI("Play! (%lu Hz, %u ch, %u bit)", (unsigned long)fmt.sample_rate,
+             fmt.channels, fmt.bits);
     break;
   }
   case APP_CMD_PAUSE: {
+    if (app->cfg.pipe) {
+      pipe_cmd_pause(app->cfg.pipe);
+    }
     set_app_state(app, APP_STATE_STOPPED);
     app_evt_t e = {.id = APP_EVT_AUDIO_STATE_CHANGED,
                    .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
-    app_post_evt(app, &e); // [FIX] brakowało
+    app_post_evt(app, &e);
     APP_LOGI("Pause!");
     break;
   }
   case APP_CMD_STOP: {
+    if (app->cfg.pipe) {
+      pipe_cmd_stop(app->cfg.pipe);
+    }
     set_app_state(app, APP_STATE_STOPPED);
     app_evt_t e = {.id = APP_EVT_AUDIO_STATE_CHANGED,
                    .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
-    app_post_evt(app, &e); // [FIX] brakowało
+    app_post_evt(app, &e);
     APP_LOGI("Stop!");
+    break;
+  }
+  case APP_CMD_SET_AUDIO_FORMAT: {
+    app->status.format.sample_rate = cmd->args.format.sample_rate;
+    app->status.format.bits = cmd->args.format.bits;
+    app->status.format.channels = cmd->args.format.channels;
+
+    // Jeśli aktualnie gramy — reconfig pipeline z nowym formatem.
+    // (pipe sam wykrywa "ten sam format" i robi no-op.)
+    if (app->cfg.pipe && atomic_load(&app->app_state) == APP_STATE_RUNNING &&
+        cmd->args.format.sample_rate != 0) {
+      pipe_format_t fmt = {
+          .sample_rate = cmd->args.format.sample_rate,
+          .bits = cmd->args.format.bits,
+          .channels = cmd->args.format.channels,
+      };
+      pipe_err_t perr = pipe_cmd_play(app->cfg.pipe, &fmt);
+      if (perr != PIPE_OK) {
+        APP_LOGW("format change: pipe reconfig failed: %s",
+                 pipe_err_to_str(perr));
+      }
+    }
+
+    app_evt_t e = {.id = APP_EVT_AUDIO_FORMAT_CHANGED,
+                   .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
+    app_post_evt(app, &e);
     break;
   }
   case APP_CMD_CLEAR_METADATA: {
@@ -136,15 +190,6 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     // TODO: reply with app->status.audio.vol_per
     break;
   }
-  case APP_CMD_SET_AUDIO_FORMAT: {
-    app->status.format.sample_rate = cmd->args.format.sample_rate;
-    app->status.format.bits = cmd->args.format.bits;
-    app->status.format.channels = cmd->args.format.channels;
-    app_evt_t e = {.id = APP_EVT_AUDIO_FORMAT_CHANGED,
-                   .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
-    app_post_evt(app, &e);
-    break;
-  }
   case APP_CMD_GET_AUDIO_FORMAT:
   case APP_CMD_BT_STOP:
   case APP_CMD_BT_START:
@@ -172,7 +217,12 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
     break;
   case APP_EVT_BT_DISCONNECTED:
     APP_LOGI("EVT: BT disconnected");
-    // TODO: stop pipeline, clear metadata
+    if (app->cfg.pipe) {
+      pipe_cmd_stop(app->cfg.pipe);
+    }
+    set_app_state(app, APP_STATE_IDLE);
+    memset(&app->status.meta, 0, sizeof(app->status.meta));
+    memset(&app->status.format, 0, sizeof(app->status.format));
     break;
   case APP_EVT_AUDIO_VOLUME_CHANGED:
     APP_LOGI("EVT: volume = %u%% (%u/127)", app->status.audio.vol_per,
@@ -195,9 +245,18 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
     // TODO: notify UART/S3
     break;
   case APP_EVT_PIPELINE_STATE_CHANGED:
+    // Szczegóły loguje pipe callback (app_pipe_on_evt_cb).
+    // Tu tylko ewentualne forward do S3 (TODO).
+    break;
   case APP_EVT_PIPELINE_FORMAT_CHANGED:
+    // Szczegóły loguje pipe callback.
+    // TODO: forward do S3.
+    break;
   case APP_EVT_PIPELINE_ERROR:
-    // TODO
+    APP_LOGE("EVT: pipeline error");
+    set_app_state(app, APP_STATE_STOPPED);
+    // TODO: forward do S3.
+    break;
     break;
   default:
     APP_LOGW("event not registered=%d", evt->id);
@@ -286,6 +345,14 @@ app_err_t app_start_system(app_t app) {
     return APP_ERR_STATE;
   }
   APP_LOGI("Starting APP subsystems");
+
+  if (app->cfg.pipe) {
+    pipe_err_t p_err = pipe_system_start(app->cfg.pipe);
+    if (p_err != PIPE_OK) {
+      APP_LOGE("pipe start failed: %s", pipe_err_to_str(p_err));
+      return APP_ERR_FAIL;
+    }
+  }
 
   if (app->cfg.abt) {
     abt_err_t a_err = abt_start(app->cfg.abt); // [FIX 6]
@@ -412,6 +479,42 @@ void app_bt_on_evt_cb(void *ctx, const abt_event_t *evt) {
   }
   default:
     APP_LOGW("BT event not registered in APP: %d", evt->evt_id);
+    break;
+  }
+}
+
+void app_pipe_on_evt_cb(void *ctx, const pipe_evt_t *evt) {
+  if (!ctx || !evt) {
+    return;
+  }
+  app_t app = (app_t)ctx;
+
+  switch (evt->id) {
+  case PIPE_EVT_STATE_CHANGED: {
+    APP_LOGI("pipe state: %s", pipe_state_to_str(evt->args.state));
+    app_evt_t e = {.id = APP_EVT_PIPELINE_STATE_CHANGED,
+                   .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
+    app_post_evt(app, &e);
+    break;
+  }
+  case PIPE_EVT_FORMAT_CHANGED: {
+    APP_LOGI("pipe format: %lu Hz, %u ch, %u bit",
+             (unsigned long)evt->args.format.sample_rate,
+             evt->args.format.channels, evt->args.format.bits);
+    app_evt_t e = {.id = APP_EVT_PIPELINE_FORMAT_CHANGED,
+                   .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
+    app_post_evt(app, &e);
+    break;
+  }
+  case PIPE_EVT_ERROR: {
+    APP_LOGE("pipe error: %d", (int)evt->args.err);
+    app_evt_t e = {.id = APP_EVT_PIPELINE_ERROR,
+                   .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
+    app_post_evt(app, &e);
+    break;
+  }
+  default:
+    APP_LOGW("pipe event not registered: %d", (int)evt->id);
     break;
   }
 }

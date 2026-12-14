@@ -99,6 +99,7 @@ typedef struct {
   abuf_diag_t buf_pcm_diag;
   ai2s_diag_t i2s_tx_diag;
   pipe_state_t state;
+  uint32_t underruns;
 } pipe_diag_t;
 
 pipe_err_t pipe_get_state(pipe_t pipe, pipe_state_t *out);
