@@ -41,8 +41,8 @@ typedef struct {
   int rx_gpio;                     /*!< RX pin, -1 = not used */
   int rts_gpio;                    /*!< RTS pin, -1 = not used */
   int cts_gpio;                    /*!< CTS pin, -1 = not used */
-  size_t rx_buf_size;              /*!< RX ring buffer, e.g. 4096 */
-  size_t tx_buf_size;              /*!< TX ring buffer, e.g. 4096 */
+  size_t rx_buf_size; /*!< RX ring buffer, must be > UART_HW_FIFO_LEN (128) */
+  size_t tx_buf_size; /*!< TX ring buffer, 0 or > UART_HW_FIFO_LEN (128) */
 } uart_cfg_t;
 
 typedef struct {
@@ -53,22 +53,46 @@ typedef struct {
   uint32_t timeout_cnt; /*!< Read timeouts, normal when task polls */
 } uart_diag_t;
 
+/**
+ * @brief Initialize UART and install the driver.
+ * @note After successful init the port is ready for uart_write/uart_read.
+ */
 uart_err_t uart_init(uart_storage_handle_t *storage, const uart_cfg_t *cfg,
                      uart_t *out);
 
+/**
+ * @brief Uninstall the driver, detach pins, and zero the handle storage.
+ * @note Storage can be reused after a subsequent uart_init.
+ */
 uart_err_t uart_destroy(uart_t u);
-
-uart_err_t uart_enable(uart_t u);
-
-uart_err_t uart_disable(uart_t u);
 
 uart_err_t uart_flush_rx_buf(uart_t u);
 
-uart_err_t uart_flush_tx_buf(uart_t u);
+/**
+ * @brief Wait until all queued TX bytes have been transmitted.
+ * @param timeout_ms UINT32_MAX blocks indefinitely.
+ */
+uart_err_t uart_wait_tx_complete(uart_t u, uint32_t timeout_ms);
 
+/**
+ * @brief Write bytes to UART.
+ * @param written Receives number of bytes queued; may be < len on error.
+ * @param timeout_ms Timeout for uart_wait_tx_done phase; UINT32_MAX = block.
+ * @retval UART_OK        all bytes queued and flushed to wire.
+ * @retval UART_ERR_TIMEOUT driver did not drain in time (bytes may still be in
+ * flight).
+ */
 uart_err_t uart_write(uart_t u, const uint8_t *data, size_t len,
                       size_t *written, uint32_t timeout_ms);
 
+/**
+ * @brief Read bytes from UART.
+ * @note Partial reads are normal: UART_OK may return *read < cap when the
+ *       driver received fewer bytes than requested before the timeout elapsed
+ *       with at least one byte available. UART_ERR_TIMEOUT means no bytes
+ *       arrived within timeout_ms.
+ * @param timeout_ms UINT32_MAX blocks until at least one byte is available.
+ */
 uart_err_t uart_read(uart_t u, uint8_t *out, size_t cap, size_t *read,
                      uint32_t timeout_ms);
 

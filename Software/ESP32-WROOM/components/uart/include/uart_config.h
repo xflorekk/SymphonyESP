@@ -10,6 +10,7 @@
 #include <driver/gpio.h>
 #include <driver/uart.h>
 #include <portmacro.h>
+#include <soc/soc_caps.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>

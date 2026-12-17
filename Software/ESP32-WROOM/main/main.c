@@ -4,18 +4,22 @@
 #include "ai2s.h"
 #include "app.h"
 #include "app_config.h"
+#include "hal/uart_types.h"
 #include "pipe.h"
+#include "uart.h"
 #include <nvs_flash.h>
 
 static abt_handle_storage_t abt_storage;
 static app_handle_storage_t app_storage;
 static pipe_handle_storage_t pipe_storage;
+static uart_storage_handle_t uart_storage;
 
 static abt_t abt = NULL;
 static app_t app = NULL;
 static pipe_t pipe = NULL;
 static abuf_t buf_pcm = NULL;
 static ai2s_t i2s_tx = NULL;
+static uart_t uart = NULL;
 
 void app_main(void) {
   esp_err_t ret = nvs_flash_init();
@@ -79,6 +83,26 @@ void app_main(void) {
   pipe_err_t pipeerr = pipe_init(&pipe_storage, &pipe_cfg, &pipe);
   if (pipeerr != PIPE_OK) {
     APP_LOGE("pipe_init failed, err=%d", pipeerr);
+    return;
+  }
+
+  uart_cfg_t uart_cfg = {
+      .port = UART_NUM_1,
+      .baud_rate = 115200,
+      .cts_gpio = -1,
+      .rts_gpio = -1,
+      .rx_gpio = 16,
+      .tx_gpio = 17,
+      .data_bits = UART_DATA_8_BITS,
+      .stop_bits = UART_STOP_BITS_1,
+      .parity = UART_PARITY_DISABLE,
+      .tx_buf_size = 2048,
+      .rx_buf_size = 2048,
+      .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+  };
+  uart_err_t uarterr = uart_init(&uart_storage, &uart_cfg, &uart);
+  if (uarterr != UART_OK) {
+    APP_LOGE("uart_init failed, err=%d", uarterr);
     return;
   }
 

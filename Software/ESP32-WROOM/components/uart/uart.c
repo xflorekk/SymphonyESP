@@ -19,6 +19,20 @@ uart_err_t uart_init(uart_storage_handle_t *storage, const uart_cfg_t *cfg,
   if (!storage || !cfg || !out) {
     return UART_ERR_INVALID_ARG;
   }
+  *out = NULL;
+
+  /* ESP-IDF requires: RX > UART_HW_FIFO_LEN, TX == 0 or TX > UART_HW_FIFO_LEN.
+   */
+  if (cfg->rx_buf_size <= SOC_UART_FIFO_LEN) {
+    UART_LOGE("rx_buf_size (%u) must be > %d", (unsigned)cfg->rx_buf_size,
+              SOC_UART_FIFO_LEN);
+    return UART_ERR_INVALID_ARG;
+  }
+  if (cfg->tx_buf_size != 0 && cfg->tx_buf_size <= SOC_UART_FIFO_LEN) {
+    UART_LOGE("tx_buf_size (%u) must be 0 or > %d", (unsigned)cfg->tx_buf_size,
+              SOC_UART_FIFO_LEN);
+    return UART_ERR_INVALID_ARG;
+  }
 
   struct uart_s *u = (struct uart_s *)storage;
   memset(u, 0, sizeof(*u));
@@ -35,14 +49,17 @@ uart_err_t uart_init(uart_storage_handle_t *storage, const uart_cfg_t *cfg,
       .source_clk = UART_SCLK_DEFAULT,
   };
   if (uart_param_config(u->cfg.port, &uart_cfg) != ESP_OK) {
+    UART_LOGE("uart_param_config failed (port=%d)", (int)u->cfg.port);
     return UART_ERR_FAIL;
   }
   if (uart_set_pin(u->cfg.port, u->cfg.tx_gpio, u->cfg.rx_gpio, u->cfg.rts_gpio,
                    u->cfg.cts_gpio) != ESP_OK) {
+    UART_LOGE("uart_set_pin failed (port=%d)", (int)u->cfg.port);
     return UART_ERR_FAIL;
   }
   if (uart_driver_install(u->cfg.port, u->cfg.rx_buf_size, u->cfg.tx_buf_size,
                           0, NULL, 0) != ESP_OK) {
+    UART_LOGE("uart_driver_install failed (port=%d)", (int)u->cfg.port);
     return UART_ERR_FAIL;
   }
 
@@ -74,11 +91,13 @@ uart_err_t uart_flush_rx_buf(uart_t u) {
   return UART_OK;
 }
 
-uart_err_t uart_flush_tx_buf(uart_t u) {
+uart_err_t uart_wait_tx_complete(uart_t u, uint32_t timeout_ms) {
   if (!u) {
     return UART_ERR_INVALID_ARG;
   }
-  if (uart_wait_tx_done(u->cfg.port, pdMS_TO_TICKS(100)) != ESP_OK) {
+  TickType_t timeout_ticks =
+      (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+  if (uart_wait_tx_done(u->cfg.port, timeout_ticks) != ESP_OK) {
     return UART_ERR_TIMEOUT;
   }
   return UART_OK;
@@ -90,29 +109,23 @@ uart_err_t uart_write(uart_t u, const uint8_t *data, size_t len,
   if (!u || !data || !written) {
     return UART_ERR_INVALID_ARG;
   }
+  *written = 0;
   if (len == 0) {
-    *written = 0;
     return UART_OK;
   }
+
   int n = uart_write_bytes(u->cfg.port, data, len);
   if (n < 0) {
     u->diag.tx_err_cnt++;
-    *written = 0;
     return UART_ERR_FAIL;
   }
-
   u->diag.tx_bytes += (uint32_t)n;
   *written = (size_t)n;
   if (*written < len) {
-    return UART_ERR_TIMEOUT;
+    return UART_ERR_FAIL;
   }
 
-  TickType_t timeout_ticks =
-      (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-  if (uart_wait_tx_done(u->cfg.port, timeout_ticks) != ESP_OK) {
-    return UART_ERR_TIMEOUT;
-  }
-  return UART_OK;
+  return uart_wait_tx_complete(u, timeout_ms);
 }
 
 uart_err_t uart_read(uart_t u, uint8_t *out, size_t cap, size_t *read,
@@ -121,8 +134,8 @@ uart_err_t uart_read(uart_t u, uint8_t *out, size_t cap, size_t *read,
   if (!u || !out || !read) {
     return UART_ERR_INVALID_ARG;
   }
+  *read = 0;
   if (cap == 0) {
-    *read = 0;
     return UART_OK;
   }
 
@@ -131,12 +144,10 @@ uart_err_t uart_read(uart_t u, uint8_t *out, size_t cap, size_t *read,
   int n = uart_read_bytes(u->cfg.port, out, cap, timeout_ticks);
   if (n < 0) {
     u->diag.rx_err_cnt++;
-    *read = 0;
     return UART_ERR_FAIL;
   }
   if (n == 0) {
     u->diag.timeout_cnt++;
-    *read = 0;
     return UART_ERR_TIMEOUT;
   }
   u->diag.rx_bytes += (uint32_t)n;
@@ -148,7 +159,9 @@ uart_err_t uart_reconfig_baudrate(uart_t u, uint32_t new_rate) {
   if (!u || new_rate == 0) {
     return UART_ERR_INVALID_ARG;
   }
-
+  if (uart_wait_tx_done(u->cfg.port, pdMS_TO_TICKS(100)) != ESP_OK) {
+    return UART_ERR_TIMEOUT;
+  }
   if (uart_set_baudrate(u->cfg.port, new_rate) != ESP_OK) {
     return UART_ERR_FAIL;
   }
