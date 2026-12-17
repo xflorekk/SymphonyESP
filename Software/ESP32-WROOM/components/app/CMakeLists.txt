@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS 
         "app.c"
+        "approto.c"
     INCLUDE_DIRS 
         "include"
     REQUIRES 
