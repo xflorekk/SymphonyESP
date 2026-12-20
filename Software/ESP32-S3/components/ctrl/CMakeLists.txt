@@ -1,8 +1,10 @@
 idf_component_register(
     SRCS        
         "ctrl_srv.c" 
+        "ctrl_uart.c"
     INCLUDE_DIRS 
         "include"
     REQUIRES     
         app
+        uart
 )

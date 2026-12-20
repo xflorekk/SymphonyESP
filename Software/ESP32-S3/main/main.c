@@ -142,8 +142,8 @@ void app_main(void) {
   /* 5. Źródło strumienia TCP (PULL GCHK/DCHK, bufor RX w PSRAM) */
   asrc_tcp_cfg_t src_tcp_cfg = {
       .chunk_bytes = 8192U,
-      .connect_timeout_ms = 6000U,
-      .chunk_timeout_ms = 12000U,
+      .connect_timeout_ms = 3000U,
+      .chunk_timeout_ms = 4000U,
       .poll_step_ms = ASRC_TCP_DEFAULT_POLL_MS,
   };
   if (asrc_tcp_init(&src_tcp_storage, &src_tcp_cfg, &src_tcp) != ASRC_TCP_OK) {
