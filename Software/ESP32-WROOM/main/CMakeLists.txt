@@ -10,4 +10,6 @@ idf_component_register(
         ai2s
         pipe
         nvs_flash
+        uart
+        ctrl
 )

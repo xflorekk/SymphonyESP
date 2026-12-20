@@ -14,4 +14,5 @@ idf_component_register(
         pipe
         nvs_flash
         esp_driver_gpio
+        uart
 )
