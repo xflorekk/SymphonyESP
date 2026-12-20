@@ -1,11 +1,12 @@
 idf_component_register(
     SRCS 
         "app.c"
-        "approto.c"
+        "app_proto.c"
     INCLUDE_DIRS 
         "include"
     REQUIRES 
         freertos
         abt
         pipe
+        ctrl
 )

@@ -4,7 +4,7 @@
 #include "ai2s.h"
 #include "app.h"
 #include "app_config.h"
-#include "hal/uart_types.h"
+#include "ctrl_uart.h"
 #include "pipe.h"
 #include "uart.h"
 #include <nvs_flash.h>
@@ -13,6 +13,7 @@ static abt_handle_storage_t abt_storage;
 static app_handle_storage_t app_storage;
 static pipe_handle_storage_t pipe_storage;
 static uart_storage_handle_t uart_storage;
+static ctrl_uart_storage_handle_t cuart_storage;
 
 static abt_t abt = NULL;
 static app_t app = NULL;
@@ -20,6 +21,7 @@ static pipe_t pipe = NULL;
 static abuf_t buf_pcm = NULL;
 static ai2s_t i2s_tx = NULL;
 static uart_t uart = NULL;
+static ctrl_uart_t ctrl_uart = NULL;
 
 void app_main(void) {
   esp_err_t ret = nvs_flash_init();
@@ -121,11 +123,27 @@ void app_main(void) {
   app_cfg_t app_cfg = {
       .abt = abt,
       .pipe = pipe,
+      .ctrl_uart =
+          NULL, /* podpinamy dopiero po app_init(), żeby uniknąć wyścigu */
   };
   if (app_init(&app_storage, &app_cfg, &app) != APP_OK) {
     APP_LOGE("app_init failed");
     return;
   }
+
+  ctrl_uart_cfg_t ctrl_uart_cfg = {
+      .uart = uart,
+      .on_cmd = app_ctrl_uart_on_cmd_cb,
+      .user_ctx = app,
+  };
+  ctrl_uart_err_t cuarterr =
+      ctrl_uart_init(&cuart_storage, &ctrl_uart_cfg, &ctrl_uart);
+  if (cuarterr != CTRL_UART_OK) {
+    APP_LOGE("ctrl_uart_init failed, err=%d", cuarterr);
+    return;
+  }
+
+  app_set_ctrl_uart(app, ctrl_uart);
 
   if (app_start_system(app) != APP_OK) {
     APP_LOGE("app_start_system failed");

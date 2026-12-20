@@ -14,6 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Limity walidacji argumentów (łatwe do dostosowania w jednym miejscu) */
+#define APP_PROTO_VOL_MAX 100U /* 100 dla %, zmień na 127 dla AVRCP vol_abs */
+#define APP_PROTO_MAX_RATE 384000U /* Maksymalne sample_rate [Hz] */
+#define APP_PROTO_MAX_CHANNELS 8   /* Maksymalna liczba kanałów */
+#define APP_PROTO_MAX_BITS 32      /* Maksymalna głębia bitowa */
+
 /* ====================================================================
  * 1. Helper functions for parser (no malloc, strictly bounded by `len`)
  * ==================================================================== */
@@ -261,7 +267,7 @@ static app_proto_err_t json_copy_string(const json_val_t *val, char *out,
       }
     }
     if (w + 1 >= out_cap) {
-      return APP_PROTO_ERR_RANGE; /* Za długi ciąg względem docelowego pola */
+      return APP_PROTO_ERR_RANGE;
     }
     out[w++] = ch;
   }
@@ -373,50 +379,46 @@ static app_proto_err_t json_get_req_int(const char *line, size_t len,
   return json_parse_int(&val, out);
 }
 
-static app_proto_err_t parse_optional_codec(const char *line, size_t len,
-                                            app_codec_t *out_codec) {
+static app_proto_err_t json_get_req_u32(const char *line, size_t len,
+                                        const char *key, uint32_t *out) {
   json_val_t val;
   bool found = false;
-  app_proto_err_t err = json_find_key(line, len, "codec", &val, &found);
+  app_proto_err_t err = json_find_key(line, len, key, &val, &found);
   if (err != APP_PROTO_OK) {
     return err;
   }
   if (!found) {
-    *out_codec = APP_CODEC_NONE;
-    return APP_PROTO_OK;
+    return APP_PROTO_ERR_MISSING_FIELD;
   }
-
-  char codec_str[16];
-  err = json_copy_string(&val, codec_str, sizeof(codec_str), false);
-  if (err != APP_PROTO_OK) {
-    return err;
-  }
-
-  if (strcmp(codec_str, "mp3") == 0) {
-    *out_codec = APP_CODEC_MP3;
-  } else if (strcmp(codec_str, "aac") == 0) {
-    *out_codec = APP_CODEC_AAC;
-  } else if (strcmp(codec_str, "pcm") == 0) {
-    *out_codec = APP_CODEC_PCM;
-  } else if (strcmp(codec_str, "none") == 0) {
-    *out_codec = APP_CODEC_NONE;
-  } else {
-    return APP_PROTO_ERR_RANGE;
-  }
-  return APP_PROTO_OK;
+  return json_parse_u32(&val, out);
 }
 
-static const char *codec_to_str(app_codec_t codec) {
-  switch (codec) {
-  case APP_CODEC_MP3:
-    return "mp3";
-  case APP_CODEC_AAC:
-    return "aac";
-  case APP_CODEC_PCM:
-    return "pcm";
-  case APP_CODEC_NONE:
+static const char *evt_to_str(app_evt_id_t id) {
+  switch (id) {
+  case APP_EVT_BT_CONNECTING:
+    return "bt_connecting";
+  case APP_EVT_BT_CONNECTED:
+    return "bt_connected";
+  case APP_EVT_BT_DISCONNECTING:
+    return "bt_disconnecting";
+  case APP_EVT_BT_DISCONNECTED:
+    return "bt_disconnected";
+  case APP_EVT_AUDIO_VOLUME_CHANGED:
+    return "audio_vol_changed";
+  case APP_EVT_AUDIO_FORMAT_CHANGED:
+    return "audio_fmt_changed";
+  case APP_EVT_AUDIO_METADATA_CHANGED:
+    return "audio_meta_changed";
+  case APP_EVT_AUDIO_STATE_CHANGED:
+    return "audio_state_changed";
+  case APP_EVT_PIPELINE_STATE_CHANGED:
+    return "pipe_state";
+  case APP_EVT_PIPELINE_FORMAT_CHANGED:
+    return "pipe_fmt";
+  case APP_EVT_PIPELINE_ERROR:
+    return "pipe_err";
   default:
-    return "none";
+    return NULL;
   }
 }
 
@@ -522,71 +524,100 @@ app_proto_err_t app_proto_parse_line(const char *line, size_t len,
     return err;
   }
 
-  if (strcmp(cmd_str, "play_tcp") == 0) {
-    out->cmd_id = APP_CMD_PLAY_TCP_STREAM;
+  if (strcmp(cmd_str, "play") == 0) {
+    out->id = APP_CMD_PLAY;
 
-    err = json_get_req_str(line, len, "host", out->args.tcp_stream.host,
-                           sizeof(out->args.tcp_stream.host), false);
-    if (err != APP_PROTO_OK) {
-      return err;
-    }
-
-    int port_val = 0;
-    err = json_get_req_int(line, len, "port", &port_val);
-    if (err != APP_PROTO_OK) {
-      return err;
-    }
-    if (port_val <= 0 || port_val > 65535) {
-      return APP_PROTO_ERR_RANGE;
-    }
-    out->args.tcp_stream.port = (uint16_t)port_val;
-
-    err = parse_optional_codec(line, len, &out->args.tcp_stream.codec);
-    if (err != APP_PROTO_OK) {
-      return err;
-    }
-
-  } else if (strcmp(cmd_str, "play_radio") == 0) {
-    out->cmd_id = APP_CMD_PLAY_NET_RADIO;
-
-    err = json_get_req_str(line, len, "url", out->args.net_radio.url,
-                           sizeof(out->args.net_radio.url), false);
-    if (err != APP_PROTO_OK) {
-      return err;
-    }
-
-    err = parse_optional_codec(line, len, &out->args.net_radio.codec);
-    if (err != APP_PROTO_OK) {
-      return err;
-    }
-
-  } else if (strcmp(cmd_str, "play_i2s") == 0) {
-    out->cmd_id = APP_CMD_PLAY_I2S_DIN;
-  } else if (strcmp(cmd_str, "play") == 0) {
-    out->cmd_id = APP_CMD_PLAY;
   } else if (strcmp(cmd_str, "stop") == 0) {
-    out->cmd_id = APP_CMD_STOP;
+    out->id = APP_CMD_STOP;
+
   } else if (strcmp(cmd_str, "pause") == 0) {
-    out->cmd_id = APP_CMD_PAUSE;
-  } else if (strcmp(cmd_str, "resume") == 0) {
-    out->cmd_id = APP_CMD_RESUME;
+    out->id = APP_CMD_PAUSE;
+
   } else if (strcmp(cmd_str, "set_vol") == 0) {
-    out->cmd_id = APP_CMD_SET_VOLUME;
+    out->id = APP_CMD_SET_VOLUME;
 
     int vol = 0;
     err = json_get_req_int(line, len, "val", &vol);
     if (err != APP_PROTO_OK) {
       return err;
     }
-    if (vol < 0 || vol > 100) {
+    if (vol < 0 || vol > (int)APP_PROTO_VOL_MAX) {
       return APP_PROTO_ERR_RANGE;
     }
-    out->args.audio.volume = (uint8_t)vol;
+    out->args.volume = (uint8_t)vol;
 
-  } else if (strcmp(cmd_str, "status") == 0) {
-    out->cmd_id = APP_CMD_GET_STATUS;
-  } else if (strcmp(cmd_str, "diag") == 0) {
-    out->cmd_id = APP_CMD_GET_DIAG;
+  } else if (strcmp(cmd_str, "set_title") == 0) {
+    out->id = APP_CMD_SET_METADATA_TITLE;
+
+    err = json_get_req_str(line, len, "val", out->args.meta.data,
+                           sizeof(out->args.meta.data), true);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+
+  } else if (strcmp(cmd_str, "set_artist") == 0) {
+    out->id = APP_CMD_SET_METADATA_ARTIST;
+
+    err = json_get_req_str(line, len, "val", out->args.meta.data,
+                           sizeof(out->args.meta.data), true);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+
+  } else if (strcmp(cmd_str, "set_fmt") == 0) {
+    out->id = APP_CMD_SET_AUDIO_FORMAT;
+
+    uint32_t rate = 0;
+    err = json_get_req_u32(line, len, "rate", &rate);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    if (rate == 0 || rate > APP_PROTO_MAX_RATE) {
+      return APP_PROTO_ERR_RANGE;
+    }
+
+    int ch = 0;
+    err = json_get_req_int(line, len, "ch", &ch);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    if (ch <= 0 || ch > APP_PROTO_MAX_CHANNELS) {
+      return APP_PROTO_ERR_RANGE;
+    }
+
+    int bits = 0;
+    err = json_get_req_int(line, len, "bits", &bits);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    /* Jeśli chcesz wyłącznie standardowe wartości PCM, użyj:
+       bits != 8 && bits != 16 && bits != 24 && bits != 32 */
+    if (bits <= 0 || bits > APP_PROTO_MAX_BITS) {
+      return APP_PROTO_ERR_RANGE;
+    }
+
+    out->args.format.sample_rate = rate;
+    out->args.format.channels = (uint8_t)ch;
+    out->args.format.bits = (uint8_t)bits;
+
+  } else if (strcmp(cmd_str, "get_vol") == 0) {
+    out->id = APP_CMD_GET_VOLUME;
+
+  } else if (strcmp(cmd_str, "get_meta") == 0) {
+    out->id = APP_CMD_GET_METADATA;
+
+  } else if (strcmp(cmd_str, "get_fmt") == 0) {
+    out->id = APP_CMD_GET_AUDIO_FORMAT;
+
+  } else if (strcmp(cmd_str, "clear_meta") == 0) {
+    out->id = APP_CMD_CLEAR_METADATA;
+
+  } else if (strcmp(cmd_str, "bt_stop") == 0) {
+    out->id = APP_CMD_BT_STOP;
+
+  } else if (strcmp(cmd_str, "bt_start") == 0) {
+    out->id = APP_CMD_BT_START;
+
   } else {
     return APP_PROTO_ERR_UNKNOWN_CMD;
   }
@@ -642,60 +673,13 @@ int app_proto_serialize_evt(const app_evt_t *evt, char *out, size_t out_cap) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
-  int len = 0;
-  unsigned long ts = (unsigned long)evt->timestamp_ms;
-
-  switch (evt->evt_id) {
-  case APP_EVT_PIPELINE_STATE_CHANGED:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"pipe_state\",\"ts\":%lu,\"state\":%d}\n", ts,
-                   (int)evt->args.pipeline.new_state);
-    break;
-  case APP_EVT_PIPELINE_FORMAT_CHANGED:
-    len = snprintf(out, out_cap, "{\"evt\":\"pipe_fmt\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_PIPELINE_EOS:
-    len = snprintf(out, out_cap, "{\"evt\":\"pipe_eos\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_PIPELINE_ERROR:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"pipe_err\",\"ts\":%lu,\"code\":%d}\n", ts,
-                   (int)evt->args.err.code);
-    break;
-  case APP_EVT_WIFI_GOT_IP:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_got_ip\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_WIFI_LOST_IP:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_lost_ip\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_WIFI_CONNECTED:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_conn\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_WIFI_DISCONNECTED:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_disc\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_CTRL_SRV_NEW_CLIENT:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"srv_client_new\",\"ts\":%lu,\"fd\":%d}\n", ts,
-                   evt->args.ctrl_srv.client_fd);
-    break;
-  case APP_EVT_CTRL_SRV_DELETE_CLIENT:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"srv_client_del\",\"ts\":%lu,\"fd\":%d}\n", ts,
-                   evt->args.ctrl_srv.client_fd);
-    break;
-  case APP_EVT_DESTROY_REQ:
-    len = snprintf(out, out_cap, "{\"evt\":\"destroy_req\",\"ts\":%lu}\n", ts);
-    break;
-  case APP_EVT_AUDIO_VOLUME_CHANGED:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"vol_changed\",\"ts\":%lu,\"vol\":%u}\n", ts,
-                   (unsigned int)evt->args.audio.new_volume);
-    break;
-  default:
+  const char *evt_name = evt_to_str(evt->id);
+  if (!evt_name) {
     return APP_PROTO_ERR_UNKNOWN_CMD;
   }
 
+  int len = snprintf(out, out_cap, "{\"evt\":\"%s\",\"ts\":%lu}\n", evt_name,
+                     (unsigned long)evt->timestamp_ms);
   if (len < 0) {
     return APP_PROTO_ERR_SYNTAX;
   }
@@ -714,44 +698,177 @@ int app_proto_serialize_status(const app_status_t *status, char *out,
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
+  const char *title = (status->meta.meta_mask & APP_METADATA_TITLE_SET)
+                          ? status->meta.title
+                          : "";
+  const char *artist = (status->meta.meta_mask & APP_METADATA_ARTIST_SET)
+                           ? status->meta.artist
+                           : "";
+
   size_t pos = 0;
   if (!append_fmt(out, out_cap, &pos,
-                  "{\"status\":\"ok\",\"data\":{\"state\":%d,\"uptime\":%lu,"
-                  "\"vol\":%u,\"fmt\":{\"rate\":%lu,\"ch\":%u,\"bits\":%u},"
-                  "\"tcp\":{\"active\":%s,\"host\":",
-                  (int)status->app_state, (unsigned long)status->uptime_ms,
-                  (unsigned int)status->audio.volume,
+                  "{\"status\":\"ok\",\"data\":{\"uptime\":%lu,"
+                  "\"audio\":{\"vol_abs\":%u,\"vol_per\":%u},"
+                  "\"fmt\":{\"rate\":%lu,\"ch\":%u,\"bits\":%u},"
+                  "\"meta\":{\"mask\":%u,\"title\":",
+                  (unsigned long)status->uptime_ms,
+                  (unsigned int)status->audio.vol_abs,
+                  (unsigned int)status->audio.vol_per,
                   (unsigned long)status->format.sample_rate,
                   (unsigned int)status->format.channels,
                   (unsigned int)status->format.bits,
-                  status->tcp_stream.active ? "true" : "false")) {
+                  (unsigned int)status->meta.meta_mask)) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
-  if (!append_json_str(out, out_cap, &pos, status->tcp_stream.host,
-                       sizeof(status->tcp_stream.host))) {
+  if (!append_json_str(out, out_cap, &pos, title, sizeof(status->meta.title))) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
+  if (!append_fmt(out, out_cap, &pos, ",\"artist\":")) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_json_str(out, out_cap, &pos, artist,
+                       sizeof(status->meta.artist))) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_fmt(out, out_cap, &pos, "}}}\n")) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  return (int)pos;
+}
+
+static bool append_meta_obj(char *out, size_t out_cap, size_t *pos,
+                            const app_status_t *status) {
+  const char *title = (status->meta.meta_mask & APP_METADATA_TITLE_SET)
+                          ? status->meta.title
+                          : "";
+  const char *artist = (status->meta.meta_mask & APP_METADATA_ARTIST_SET)
+                           ? status->meta.artist
+                           : "";
+
+  if (!append_fmt(out, out_cap, pos, "\"mask\":%u,\"title\":",
+                  (unsigned int)status->meta.meta_mask)) {
+    return false;
+  }
+  if (!append_json_str(out, out_cap, pos, title, sizeof(status->meta.title))) {
+    return false;
+  }
+  if (!append_fmt(out, out_cap, pos, ",\"artist\":")) {
+    return false;
+  }
+  return append_json_str(out, out_cap, pos, artist,
+                         sizeof(status->meta.artist));
+}
+
+int app_proto_serialize_evt_ex(const app_evt_t *evt, const app_status_t *status,
+                               app_state_t state, char *out, size_t out_cap) {
+  if (!evt || !status) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  if (!out || out_cap == 0) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  const char *evt_name = evt_to_str(evt->id);
+  if (!evt_name) {
+    return APP_PROTO_ERR_UNKNOWN_CMD;
+  }
+
+  size_t pos = 0;
+  if (!append_fmt(out, out_cap, &pos, "{\"evt\":\"%s\",\"ts\":%lu", evt_name,
+                  (unsigned long)evt->timestamp_ms)) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  bool ok = true;
+  switch (evt->id) {
+  case APP_EVT_AUDIO_VOLUME_CHANGED:
+    ok = append_fmt(out, out_cap, &pos, ",\"vol_per\":%u,\"vol_abs\":%u",
+                    (unsigned int)status->audio.vol_per,
+                    (unsigned int)status->audio.vol_abs);
+    break;
+  case APP_EVT_AUDIO_FORMAT_CHANGED:
+    ok = append_fmt(out, out_cap, &pos, ",\"rate\":%lu,\"ch\":%u,\"bits\":%u",
+                    (unsigned long)status->format.sample_rate,
+                    (unsigned int)status->format.channels,
+                    (unsigned int)status->format.bits);
+    break;
+  case APP_EVT_AUDIO_METADATA_CHANGED:
+    ok = append_fmt(out, out_cap, &pos, ",") &&
+         append_meta_obj(out, out_cap, &pos, status);
+    break;
+  case APP_EVT_AUDIO_STATE_CHANGED:
+    ok = append_fmt(out, out_cap, &pos, ",\"state\":%d", (int)state);
+    break;
+  default:
+    break;
+  }
+
+  if (!ok || !append_fmt(out, out_cap, &pos, "}\n")) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+  return (int)pos;
+}
+
+int app_proto_serialize_vol_resp(uint32_t req_id, const app_status_t *status,
+                                 char *out, size_t out_cap) {
+  if (!status) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  if (!out || out_cap == 0) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+  int len = snprintf(out, out_cap,
+                     "{\"id\":%lu,\"status\":\"ok\","
+                     "\"data\":{\"vol_per\":%u,\"vol_abs\":%u}}\n",
+                     (unsigned long)req_id, (unsigned int)status->audio.vol_per,
+                     (unsigned int)status->audio.vol_abs);
+  if (len < 0) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  return ((size_t)len >= out_cap) ? APP_PROTO_ERR_BUF_TOO_SMALL : len;
+}
+
+int app_proto_serialize_fmt_resp(uint32_t req_id, const app_status_t *status,
+                                 char *out, size_t out_cap) {
+  if (!status) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  if (!out || out_cap == 0) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+  int len = snprintf(
+      out, out_cap,
+      "{\"id\":%lu,\"status\":\"ok\","
+      "\"data\":{\"rate\":%lu,\"ch\":%u,\"bits\":%u}}\n",
+      (unsigned long)req_id, (unsigned long)status->format.sample_rate,
+      (unsigned int)status->format.channels, (unsigned int)status->format.bits);
+  if (len < 0) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  return ((size_t)len >= out_cap) ? APP_PROTO_ERR_BUF_TOO_SMALL : len;
+}
+
+int app_proto_serialize_meta_resp(uint32_t req_id, const app_status_t *status,
+                                  char *out, size_t out_cap) {
+  if (!status) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  if (!out || out_cap == 0) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+  size_t pos = 0;
   if (!append_fmt(out, out_cap, &pos,
-                  ",\"port\":%u,\"codec\":\"%s\"},"
-                  "\"radio\":{\"active\":%s,\"url\":",
-                  (unsigned int)status->tcp_stream.port,
-                  codec_to_str(status->tcp_stream.codec),
-                  status->net_radio.active ? "true" : "false")) {
+                  "{\"id\":%lu,\"status\":\"ok\",\"data\":{",
+                  (unsigned long)req_id) ||
+      !append_meta_obj(out, out_cap, &pos, status) ||
+      !append_fmt(out, out_cap, &pos, "}}\n")) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
-
-  if (!append_json_str(out, out_cap, &pos, status->net_radio.url,
-                       sizeof(status->net_radio.url))) {
-    return APP_PROTO_ERR_BUF_TOO_SMALL;
-  }
-
-  if (!append_fmt(out, out_cap, &pos, ",\"codec\":\"%s\"}}}\n",
-                  codec_to_str(status->net_radio.codec))) {
-    return APP_PROTO_ERR_BUF_TOO_SMALL;
-  }
-
   return (int)pos;
 }
 

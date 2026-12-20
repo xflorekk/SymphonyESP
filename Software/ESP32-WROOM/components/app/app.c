@@ -4,13 +4,19 @@
 #include "app.h"
 #include "abt.h"
 #include "app_config.h"
+#include "app_proto.h"
 #include "app_sys.h"
+#include "ctrl_uart.h"
 
 #include <stdatomic.h>
 #include <string.h>
 
+#ifndef APP_PROTO_TX_BUF_SIZE
+#define APP_PROTO_TX_BUF_SIZE 512
+#endif
+
 struct app_s {
-  app_cfg_t cfg; // [FIX 1] brakowało
+  app_cfg_t cfg;
 
   app_status_t status;
 
@@ -33,6 +39,7 @@ struct app_s {
 
   _Atomic abt_a2dp_state_t bt_state;
   _Atomic app_state_t app_state;
+  _Atomic ctrl_uart_t ctrl_uart;
 };
 
 _Static_assert(sizeof(struct app_s) <= APP_STORAGE_SIZE,
@@ -54,15 +61,41 @@ static void set_bt_state(app_t app, abt_a2dp_state_t new) {
   }
 }
 
-// [FIX 2] sprawdzenie kompletności metadanych w jednym miejscu
 static bool meta_complete(const app_status_t *s) {
   const uint8_t need = APP_METADATA_TITLE_SET | APP_METADATA_ARTIST_SET;
   return (s->meta.meta_mask & need) == need;
 }
 
+static void uart_send_len(app_t app, const char *buf, int len) {
+  ctrl_uart_t cu = atomic_load(&app->ctrl_uart);
+  if (!cu) {
+    return;
+  }
+  if (len <= 0) {
+    APP_LOGW("proto serialize err: %s",
+             app_proto_err_to_str((app_proto_err_t)len));
+    return;
+  }
+  ctrl_uart_err_t err = ctrl_uart_send(cu, (const uint8_t *)buf, (size_t)len);
+  if (err != CTRL_UART_OK) {
+    APP_LOGW("ctrl_uart_send failed: %s", ctrl_uart_err_to_str(err));
+  }
+}
+
+static void uart_send_evt(app_t app, const app_evt_t *evt, char *tx_buf,
+                          size_t tx_cap) {
+  if (!atomic_load(&app->ctrl_uart)) {
+    return;
+  }
+  int n = app_proto_serialize_evt_ex(
+      evt, &app->status, atomic_load(&app->app_state), tx_buf, tx_cap);
+  uart_send_len(app, tx_buf, n);
+}
+
 /* Command handler */
 
-static void handle_cmd(app_t app, const app_cmd_t *cmd) {
+static void handle_cmd(app_t app, const app_cmd_t *cmd, char *tx_buf,
+                       size_t tx_cap) {
   switch (cmd->id) {
   case APP_CMD_PLAY: {
     if (!app->cfg.pipe) {
@@ -121,8 +154,6 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     app->status.format.bits = cmd->args.format.bits;
     app->status.format.channels = cmd->args.format.channels;
 
-    // Jeśli aktualnie gramy — reconfig pipeline z nowym formatem.
-    // (pipe sam wykrywa "ten sam format" i robi no-op.)
     if (app->cfg.pipe && atomic_load(&app->app_state) == APP_STATE_RUNNING &&
         cmd->args.format.sample_rate != 0) {
       pipe_format_t fmt = {
@@ -149,7 +180,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
   case APP_CMD_SET_METADATA_ARTIST: {
     strlcpy(app->status.meta.artist, cmd->args.meta.data,
             sizeof(app->status.meta.artist));
-    app->status.meta.meta_mask |= APP_METADATA_ARTIST_SET; // [FIX 2] stała
+    app->status.meta.meta_mask |= APP_METADATA_ARTIST_SET;
     if (meta_complete(&app->status)) {
       app_evt_t e = {.id = APP_EVT_AUDIO_METADATA_CHANGED,
                      .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
@@ -160,7 +191,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
   case APP_CMD_SET_METADATA_TITLE: {
     strlcpy(app->status.meta.title, cmd->args.meta.data,
             sizeof(app->status.meta.title));
-    app->status.meta.meta_mask |= APP_METADATA_TITLE_SET; // [FIX 2] stała
+    app->status.meta.meta_mask |= APP_METADATA_TITLE_SET;
     if (meta_complete(&app->status)) {
       app_evt_t e = {.id = APP_EVT_AUDIO_METADATA_CHANGED,
                      .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
@@ -169,13 +200,16 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     break;
   }
   case APP_CMD_GET_METADATA: {
-    if (meta_complete(&app->status)) {
-      // TODO: reply to client (UART/S3)
+    if (!atomic_load(&app->ctrl_uart)) {
+      break;
     }
+    int n = app_proto_serialize_meta_resp(cmd->req_id, &app->status, tx_buf,
+                                          tx_cap);
+    uart_send_len(app, tx_buf, n);
     break;
   }
   case APP_CMD_SET_VOLUME: {
-    if (cmd->args.volume > 100) { // [FIX 3] walidacja
+    if (cmd->args.volume > 100) {
       APP_LOGW("SET_VOLUME out of range: %u", cmd->args.volume);
       break;
     }
@@ -187,10 +221,23 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     break;
   }
   case APP_CMD_GET_VOLUME: {
-    // TODO: reply with app->status.audio.vol_per
+    if (!atomic_load(&app->ctrl_uart)) {
+      break;
+    }
+    int n =
+        app_proto_serialize_vol_resp(cmd->req_id, &app->status, tx_buf, tx_cap);
+    uart_send_len(app, tx_buf, n);
     break;
   }
-  case APP_CMD_GET_AUDIO_FORMAT:
+  case APP_CMD_GET_AUDIO_FORMAT: {
+    if (!atomic_load(&app->ctrl_uart)) {
+      break;
+    }
+    int n =
+        app_proto_serialize_fmt_resp(cmd->req_id, &app->status, tx_buf, tx_cap);
+    uart_send_len(app, tx_buf, n);
+    break;
+  }
   case APP_CMD_BT_STOP:
   case APP_CMD_BT_START:
     // TODO
@@ -203,17 +250,20 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
 
 /* Event handler */
 
-static void handle_evt(app_t app, const app_evt_t *evt) {
+static void handle_evt(app_t app, const app_evt_t *evt, char *tx_buf,
+                       size_t tx_cap) {
   switch (evt->id) {
   case APP_EVT_BT_CONNECTING:
     APP_LOGI("EVT: BT connecting (t=%lu)", (unsigned long)evt->timestamp_ms);
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_BT_CONNECTED:
     APP_LOGI("EVT: BT connected");
-    // TODO: notify UART/S3, wake pipeline
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_BT_DISCONNECTING:
     APP_LOGI("EVT: BT disconnecting");
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_BT_DISCONNECTED:
     APP_LOGI("EVT: BT disconnected");
@@ -223,40 +273,36 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
     set_app_state(app, APP_STATE_IDLE);
     memset(&app->status.meta, 0, sizeof(app->status.meta));
     memset(&app->status.format, 0, sizeof(app->status.format));
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_AUDIO_VOLUME_CHANGED:
     APP_LOGI("EVT: volume = %u%% (%u/127)", app->status.audio.vol_per,
              app->status.audio.vol_abs);
-    // TODO: apply to I2S/DAC, notify UART/S3
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_AUDIO_FORMAT_CHANGED:
     APP_LOGI("EVT: format = %lu Hz, %u ch, %u bit",
              (unsigned long)app->status.format.sample_rate,
              app->status.format.channels, app->status.format.bits);
-    // TODO: reconfigure pipeline/I2S
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_AUDIO_METADATA_CHANGED:
     APP_LOGI("EVT: metadata title='%s' artist='%s'", app->status.meta.title,
              app->status.meta.artist);
-    // TODO: notify UART/S3
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_AUDIO_STATE_CHANGED:
     APP_LOGI("EVT: audio state = %d", (int)atomic_load(&app->app_state));
-    // TODO: notify UART/S3
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_PIPELINE_STATE_CHANGED:
-    // Szczegóły loguje pipe callback (app_pipe_on_evt_cb).
-    // Tu tylko ewentualne forward do S3 (TODO).
-    break;
   case APP_EVT_PIPELINE_FORMAT_CHANGED:
-    // Szczegóły loguje pipe callback.
-    // TODO: forward do S3.
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   case APP_EVT_PIPELINE_ERROR:
     APP_LOGE("EVT: pipeline error");
     set_app_state(app, APP_STATE_STOPPED);
-    // TODO: forward do S3.
-    break;
+    uart_send_evt(app, evt, tx_buf, tx_cap);
     break;
   default:
     APP_LOGW("event not registered=%d", evt->id);
@@ -268,26 +314,26 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
 
 static void app_task(void *arg) {
   app_t app = (app_t)arg;
+  char tx_buf[APP_PROTO_TX_BUF_SIZE]; /* alokacja raz na stosie taska */
 
   while (1) {
     QueueSetMemberHandle_t active =
         xQueueSelectFromSet(app->qset, portMAX_DELAY);
-    if (!active) { // [FIX 8] null check
+    if (!active) {
       continue;
     }
     if (active == app->cmd_q) {
       app_cmd_t cmd;
       if (xQueueReceive(app->cmd_q, &cmd, 0) == pdTRUE) {
-        handle_cmd(app, &cmd);
+        handle_cmd(app, &cmd, tx_buf, sizeof(tx_buf));
       }
     } else if (active == app->evt_q) {
       app_evt_t evt;
       if (xQueueReceive(app->evt_q, &evt, 0) == pdTRUE) {
-        handle_evt(app, &evt);
+        handle_evt(app, &evt, tx_buf, sizeof(tx_buf));
       }
     }
   }
-  // unreachable
 }
 
 /* API */
@@ -302,8 +348,9 @@ app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
   memset(app, 0, sizeof(*app));
 
   app->cfg = *cfg;
-  atomic_init(&app->app_state, APP_STATE_INIT); // [FIX 2]
+  atomic_init(&app->app_state, APP_STATE_INIT);
   atomic_init(&app->bt_state, 0);
+  atomic_init(&app->ctrl_uart, cfg->ctrl_uart);
 
   app->cmd_q = xQueueCreateStatic(APP_CMD_QUEUE_LEN, sizeof(app_cmd_t),
                                   app->cmd_q_storage, &app->cmd_q_buf);
@@ -312,8 +359,9 @@ app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
   app->qset = xQueueCreateSet(APP_CMD_QUEUE_LEN + APP_EVT_QUEUE_LEN);
 
   if (!app->cmd_q || !app->evt_q || !app->qset) {
-    if (app->qset)
+    if (app->qset) {
       vQueueDelete(app->qset);
+    }
     return APP_ERR_NO_MEM;
   }
   xQueueAddToSet(app->cmd_q, app->qset);
@@ -326,7 +374,7 @@ app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
       app->task_prio, app->task_stack, &app->task_tcb, app->task_core);
 
   if (!app->task_h) {
-    vQueueDelete(app->qset); // [FIX 9] cleanup
+    vQueueDelete(app->qset);
     return APP_ERR_NO_MEM;
   }
 
@@ -334,6 +382,14 @@ app_err_t app_init(app_handle_storage_t *storage, const app_cfg_t *cfg,
            (unsigned)sizeof(struct app_s), APP_STORAGE_SIZE);
 
   *out = app;
+  return APP_OK;
+}
+
+app_err_t app_set_ctrl_uart(app_t app, ctrl_uart_t cu) {
+  if (!app) {
+    return APP_ERR_INVALID_ARG;
+  }
+  atomic_store(&app->ctrl_uart, cu);
   return APP_OK;
 }
 
@@ -355,9 +411,9 @@ app_err_t app_start_system(app_t app) {
   }
 
   if (app->cfg.abt) {
-    abt_err_t a_err = abt_start(app->cfg.abt); // [FIX 6]
+    abt_err_t a_err = abt_start(app->cfg.abt);
     if (a_err != ABT_OK) {
-      APP_LOGE("BT start failed: %d", a_err); // [FIX 7] średnik
+      APP_LOGE("BT start failed: %d", a_err);
       return APP_ERR_FAIL;
     }
   }
@@ -385,12 +441,12 @@ app_err_t app_post_evt(app_t app, const app_evt_t *evt) {
 /* BT callback (runtime kontekst stosu BT) */
 
 void app_bt_on_evt_cb(void *ctx, const abt_event_t *evt) {
-  if (!ctx || !evt) { // [FIX] null check
+  if (!ctx || !evt) {
     return;
   }
   app_t app = (app_t)ctx;
 
-  switch (evt->evt_id) { // [FIX 4] literówka
+  switch (evt->evt_id) {
   case ABT_EVENT_BT_CONNECTING: {
     app_evt_t e = {.id = APP_EVT_BT_CONNECTING,
                    .timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS};
@@ -420,18 +476,17 @@ void app_bt_on_evt_cb(void *ctx, const abt_event_t *evt) {
     app_cmd_t c = {
         .id = APP_CMD_SET_VOLUME,
         .origin = APP_CMD_ORIGIN_BT,
-        .args.volume = vol_per, // [FIX 4] .args.volume
+        .args.volume = vol_per,
     };
     app_send_cmd(app, &c, 0);
     break;
   }
   case ABT_EVENT_AUDIO_FORMAT_CHANGED: {
     app_cmd_t c = {
-        .id = APP_CMD_SET_AUDIO_FORMAT, // [FIX 5] poprawny ID
+        .id = APP_CMD_SET_AUDIO_FORMAT,
         .origin = APP_CMD_ORIGIN_BT,
         .args.format =
             {
-                // [FIX 5] .args.format
                 .sample_rate = evt->args.audio.sample_rate,
                 .channels = evt->args.audio.channels,
                 .bits = evt->args.audio.bits,
@@ -441,8 +496,6 @@ void app_bt_on_evt_cb(void *ctx, const abt_event_t *evt) {
     break;
   }
   case ABT_EVENT_AUDIO_METADATA_CHANGED: {
-    // [FIX 6] obsłuż niezależnie oba pola (abt.c wysyła je jako osobne eventy,
-    // ale jeśli kiedyś przyjdą razem, też zadziała).
     if (evt->args.meta.title[0] != '\0') {
       app_cmd_t c = {
           .id = APP_CMD_SET_METADATA_TITLE,
@@ -517,4 +570,12 @@ void app_pipe_on_evt_cb(void *ctx, const pipe_evt_t *evt) {
     APP_LOGW("pipe event not registered: %d", (int)evt->id);
     break;
   }
+}
+
+void app_ctrl_uart_on_cmd_cb(void *ctx, const app_cmd_t *cmd) {
+  if (!ctx || !cmd) {
+    return;
+  }
+  app_t app = (app_t)ctx;
+  app_send_cmd(app, cmd, 100);
 }

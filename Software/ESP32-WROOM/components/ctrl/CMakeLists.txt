@@ -1,0 +1,10 @@
+idf_component_register(
+    SRCS 
+        "ctrl_uart.c"
+    INCLUDE_DIRS 
+        "include"
+    REQUIRES 
+        uart
+        freertos
+        app
+)

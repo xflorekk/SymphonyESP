@@ -86,6 +86,11 @@ uart_err_t uart_write(uart_t u, const uint8_t *data, size_t len,
                       size_t *written, uint32_t timeout_ms);
 
 /**
+ * @brief Get number of bytes currently waiting in the RX ring buffer.
+ */
+uart_err_t uart_get_rx_buffered(uart_t u, size_t *out_len);
+
+/**
  * @brief Read bytes from UART.
  * @note Partial reads are normal: UART_OK may return *read < cap when the
  *       driver received fewer bytes than requested before the timeout elapsed

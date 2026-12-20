@@ -105,7 +105,6 @@ uart_err_t uart_wait_tx_complete(uart_t u, uint32_t timeout_ms) {
 
 uart_err_t uart_write(uart_t u, const uint8_t *data, size_t len,
                       size_t *written, uint32_t timeout_ms) {
-
   if (!u || !data || !written) {
     return UART_ERR_INVALID_ARG;
   }
@@ -125,7 +124,20 @@ uart_err_t uart_write(uart_t u, const uint8_t *data, size_t len,
     return UART_ERR_FAIL;
   }
 
+  if (timeout_ms == 0) {
+    return UART_OK;
+  }
   return uart_wait_tx_complete(u, timeout_ms);
+}
+
+uart_err_t uart_get_rx_buffered(uart_t u, size_t *out_len) {
+  if (!u || !out_len) {
+    return UART_ERR_INVALID_ARG;
+  }
+  if (uart_get_buffered_data_len(u->cfg.port, out_len) != ESP_OK) {
+    return UART_ERR_FAIL;
+  }
+  return UART_OK;
 }
 
 uart_err_t uart_read(uart_t u, uint8_t *out, size_t cap, size_t *read,

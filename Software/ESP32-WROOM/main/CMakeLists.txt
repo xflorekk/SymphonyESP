@@ -11,4 +11,5 @@ idf_component_register(
         pipe
         nvs_flash
         uart
+        ctrl
 )

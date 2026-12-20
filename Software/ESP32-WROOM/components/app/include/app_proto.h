@@ -1,6 +1,8 @@
 /**
  * @file app_proto.h
+ * @brief Shared protocol parser, used to link APP and CTRL layers
  */
+
 #ifndef APP_PROTO_H
 #define APP_PROTO_H
 
@@ -56,9 +58,25 @@ int app_proto_serialize_evt(const app_evt_t *evt, char *out, size_t out_cap);
 int app_proto_serialize_status(const app_status_t *status, char *out,
                                size_t out_cap);
 
+int app_proto_serialize_evt_ex(const app_evt_t *evt, const app_status_t *status,
+                               app_state_t state, char *out, size_t out_cap);
+
+int app_proto_serialize_vol_resp(uint32_t req_id, const app_status_t *status,
+                                 char *out, size_t out_cap);
+
+int app_proto_serialize_fmt_resp(uint32_t req_id, const app_status_t *status,
+                                 char *out, size_t out_cap);
+
+int app_proto_serialize_meta_resp(uint32_t req_id, const app_status_t *status,
+                                  char *out, size_t out_cap);
+
 /**
  *
  */
 const char *app_proto_err_to_str(app_proto_err_t err);
 
-#endif /* APP_PROTO_H*/
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* APP_PROTO_H */
