@@ -1,13 +1,13 @@
 /**
  * @file app.h
- * @brief Główny mediator aplikacji (WIFI <-> CTRL_SRV <-> PIPE).
+ * @brief Główny mediator aplikacji (WIFI <-> CTRL_SRV <-> CTRL_UART <-> PIPE).
  */
-
 #ifndef APP_H
 #define APP_H
 
 #include "app_config.h"
 #include "app_sys.h"
+#include "ctrl_uart.h"
 #include "pipe.h"
 #include "wifi.h"
 
@@ -18,7 +18,7 @@ extern "C" {
 /**
  * Storage size for APP struct (app_s), in bytes.
  */
-#define APP_STORAGE_SIZE (16 * 1024)
+#define APP_STORAGE_SIZE (24 * 1024)
 
 typedef struct {
   uint8_t _opaque[APP_STORAGE_SIZE];
@@ -33,15 +33,13 @@ typedef enum {
   APP_ERR_FAIL = -5,
 } app_err_t;
 
-/**
- * @brief Handle is opaque.
- */
 typedef struct app_s *app_t;
 
 typedef struct {
-  /* Subsystems (components) handles, injected here */
   struct wifi_s *wifi;
   struct ctrl_srv_s *ctrl_srv;
+  ctrl_uart_t ctrl_uart; /* Przy bezpiecznej kolejności startu przekaż NULL i
+                            użyj app_set_ctrl_uart() */
   pipe_t pipe;
 } app_cfg_t;
 
@@ -69,11 +67,17 @@ app_err_t app_post_event(app_t app, const app_evt_t *evt);
 void app_set_handles(app_t app, struct wifi_s *wifi,
                      struct ctrl_srv_s *ctrl_srv, pipe_t pipe);
 
+app_err_t app_set_ctrl_uart(app_t app, ctrl_uart_t ctrl_uart);
+
 void app_wifi_on_evt_cb(void *ctx, wifi_evt_t evt, const wifi_evt_data_t *data);
 
 void app_ctrl_srv_on_cmd_cb(void *ctx, const app_cmd_t *cmd);
 
 void app_ctrl_srv_on_evt_cb(void *ctx, const app_evt_t *evt);
+
+void app_ctrl_uart_on_cmd_cb(void *ctx, const app_cmd_t *cmd);
+
+void app_ctrl_uart_on_evt_cb(void *ctx, const app_evt_t *evt);
 
 void app_pipe_on_evt_cb(void *ctx, const pipe_evt_t *evt);
 

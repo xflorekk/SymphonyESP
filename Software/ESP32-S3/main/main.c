@@ -10,7 +10,9 @@
 #include "app.h"
 #include "asrc_tcp.h"
 #include "ctrl_srv.h"
+#include "ctrl_uart.h"
 #include "pipe.h"
+#include "uart.h"
 #include "wifi.h"
 
 #include <driver/gpio.h>
@@ -42,6 +44,8 @@ static adec_t dec = NULL;
 static ai2s_t i2s_tx = NULL;
 static asrc_tcp_t src_tcp = NULL;
 static pipe_t audio_pipe = NULL;
+static uart_t uart = NULL;
+static ctrl_uart_t ctrl_uart = NULL;
 
 /* ====================================================================
  * 3. Statyczne obszary pamięci (.bss w wewnętrznym SRAM)
@@ -53,6 +57,8 @@ static wifi_handle_storage_t wifi_storage;
 static ctrl_srv_handle_storage_t ctrl_srv_storage;
 static asrc_tcp_handle_storage_t src_tcp_storage;
 static pipe_handle_storage_t pipe_storage;
+static ctrl_uart_storage_handle_t cuart_storage;
+static uart_storage_handle_t uart_storage;
 
 void app_main(void) {
   esp_err_t ret = nvs_flash_init();
@@ -70,7 +76,6 @@ void app_main(void) {
     ESP_LOGE(TAG, "app_init failed");
     return;
   }
-
   /* 2. Bufory kołowe SPSC (tablice danych w PSRAM, struktury kontrolne w SRAM)
    */
   abuf_cfg_t cmp_buf_cfg = {
@@ -198,8 +203,43 @@ void app_main(void) {
     return;
   }
 
+  uart_cfg_t uart_cfg = {
+      .port = UART_NUM_1,
+      .baud_rate = 115200,
+      .cts_gpio = -1,
+      .rts_gpio = -1,
+      .rx_gpio = 16,
+      .tx_gpio = 17,
+      .data_bits = UART_DATA_8_BITS,
+      .stop_bits = UART_STOP_BITS_1,
+      .parity = UART_PARITY_DISABLE,
+      .tx_buf_size = 2048,
+      .rx_buf_size = 2048,
+      .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+  };
+  uart_err_t uarterr = uart_init(&uart_storage, &uart_cfg, &uart);
+  if (uarterr != UART_OK) {
+    APP_LOGE("uart_init failed, err=%d", uarterr);
+    return;
+  }
+
   /* 8. Podpięcie wszystkich uchwytów do APP i start systemu */
   app_set_handles(app, wifi, ctrl_srv, audio_pipe);
+
+  ctrl_uart_cfg_t ctrl_uart_cfg = {
+      .uart = uart,
+      .on_cmd = app_ctrl_uart_on_cmd_cb,
+      .on_evt = app_ctrl_uart_on_evt_cb,
+      .user_ctx = app,
+  };
+  ctrl_uart_err_t cuarterr =
+      ctrl_uart_init(&cuart_storage, &ctrl_uart_cfg, &ctrl_uart);
+  if (cuarterr != CTRL_UART_OK) {
+    APP_LOGE("ctrl_uart_init failed, err=%d", cuarterr);
+    return;
+  }
+
+  app_set_ctrl_uart(app, ctrl_uart);
 
   if (app_start_system(app) != APP_OK) {
     ESP_LOGE(TAG, "couldn't start system...");

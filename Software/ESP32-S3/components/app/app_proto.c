@@ -14,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define APP_PROTO_MAX_RATE 384000U
+#define APP_PROTO_MAX_CHANNELS 8
+#define APP_PROTO_MAX_BITS 32
+
 /* ====================================================================
  * 1. Helper functions for parser (no malloc, strictly bounded by `len`)
  * ==================================================================== */
@@ -44,7 +48,6 @@ static const char *skip_ws(const char *p, const char *end) {
   return p;
 }
 
-/* Przesuwa *pp na zamykający '"' (pomijając znaki escape). */
 static bool scan_string_end(const char **pp, const char *end) {
   const char *p = *pp;
   while (p < end) {
@@ -62,15 +65,13 @@ static bool scan_string_end(const char **pp, const char *end) {
       continue;
     }
     if (c < 0x20) {
-      return false; /* Surowe znaki kontrolne są niedozwolone w stringu JSON */
+      return false;
     }
     p++;
   }
   return false;
 }
 
-/* Przesuwa *pp za zamykający '}' lub ']' z uwzględnieniem zagnieżdżeń i
- * stringów. */
 static bool scan_container_end(const char **pp, const char *end) {
   const char *p = *pp;
   char open_ch = *p;
@@ -100,8 +101,6 @@ static bool scan_container_end(const char **pp, const char *end) {
   return false;
 }
 
-/* Skanuje główny obiekt JSON, waliduje składnię i szuka klucza na poziomie 1.
- */
 static app_proto_err_t json_find_key(const char *line, size_t len,
                                      const char *target_key,
                                      json_val_t *out_val, bool *found) {
@@ -124,7 +123,6 @@ static app_proto_err_t json_find_key(const char *line, size_t len,
   }
 
   while (p < end) {
-    /* 1. Klucz */
     p = skip_ws(p, end);
     if (p >= end || *p != '"') {
       return APP_PROTO_ERR_SYNTAX;
@@ -135,16 +133,14 @@ static app_proto_err_t json_find_key(const char *line, size_t len,
       return APP_PROTO_ERR_SYNTAX;
     }
     size_t key_len = (size_t)(p - key_start);
-    p++; /* pomiń '"' */
+    p++;
 
-    /* 2. Dwukropek */
     p = skip_ws(p, end);
     if (p >= end || *p != ':') {
       return APP_PROTO_ERR_SYNTAX;
     }
     p++;
 
-    /* 3. Wartość */
     p = skip_ws(p, end);
     if (p >= end) {
       return APP_PROTO_ERR_SYNTAX;
@@ -159,7 +155,7 @@ static app_proto_err_t json_find_key(const char *line, size_t len,
         return APP_PROTO_ERR_SYNTAX;
       }
       val.len = (size_t)(p - val.ptr);
-      p++; /* pomiń '"' */
+      p++;
     } else if (*p == '{' || *p == '[') {
       val.type = (*p == '{') ? JSON_VAL_OBJECT : JSON_VAL_ARRAY;
       val.ptr = p;
@@ -194,7 +190,6 @@ static app_proto_err_t json_find_key(const char *line, size_t len,
       *found = true;
     }
 
-    /* 4. Przecinek lub koniec obiektu */
     p = skip_ws(p, end);
     if (p < end && *p == ',') {
       p++;
@@ -261,7 +256,7 @@ static app_proto_err_t json_copy_string(const json_val_t *val, char *out,
       }
     }
     if (w + 1 >= out_cap) {
-      return APP_PROTO_ERR_RANGE; /* Za długi ciąg względem docelowego pola */
+      return APP_PROTO_ERR_RANGE;
     }
     out[w++] = ch;
   }
@@ -359,6 +354,18 @@ static app_proto_err_t json_get_req_str(const char *line, size_t len,
   return json_copy_string(&val, out, out_cap, allow_empty);
 }
 
+static app_proto_err_t json_get_opt_str(const char *line, size_t len,
+                                        const char *key, char *out,
+                                        size_t out_cap, bool allow_empty,
+                                        bool *found) {
+  json_val_t val;
+  app_proto_err_t err = json_find_key(line, len, key, &val, found);
+  if (err != APP_PROTO_OK || !(*found)) {
+    return err;
+  }
+  return json_copy_string(&val, out, out_cap, allow_empty);
+}
+
 static app_proto_err_t json_get_req_int(const char *line, size_t len,
                                         const char *key, int *out) {
   json_val_t val;
@@ -371,6 +378,28 @@ static app_proto_err_t json_get_req_int(const char *line, size_t len,
     return APP_PROTO_ERR_MISSING_FIELD;
   }
   return json_parse_int(&val, out);
+}
+
+static app_proto_err_t json_get_opt_int(const char *line, size_t len,
+                                        const char *key, int *out,
+                                        bool *found) {
+  json_val_t val;
+  app_proto_err_t err = json_find_key(line, len, key, &val, found);
+  if (err != APP_PROTO_OK || !(*found)) {
+    return err;
+  }
+  return json_parse_int(&val, out);
+}
+
+static app_proto_err_t json_get_opt_u32(const char *line, size_t len,
+                                        const char *key, uint32_t *out,
+                                        bool *found) {
+  json_val_t val;
+  app_proto_err_t err = json_find_key(line, len, key, &val, found);
+  if (err != APP_PROTO_OK || !(*found)) {
+    return err;
+  }
+  return json_parse_u32(&val, out);
 }
 
 static app_proto_err_t parse_optional_codec(const char *line, size_t len,
@@ -402,6 +431,102 @@ static app_proto_err_t parse_optional_codec(const char *line, size_t len,
     *out_codec = APP_CODEC_NONE;
   } else {
     return APP_PROTO_ERR_RANGE;
+  }
+  return APP_PROTO_OK;
+}
+
+static app_proto_err_t parse_bt_vol_fields(const char *obj, size_t len,
+                                           app_evt_t *out) {
+  int vol_per = 0;
+  int vol_abs = 0;
+  bool found = false;
+
+  app_proto_err_t err = json_get_opt_int(obj, len, "vol_per", &vol_per, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+  if (found && (vol_per < 0 || vol_per > 100)) {
+    return APP_PROTO_ERR_RANGE;
+  }
+
+  err = json_get_opt_int(obj, len, "vol_abs", &vol_abs, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+  if (found && (vol_abs < 0 || vol_abs > 127)) {
+    return APP_PROTO_ERR_RANGE;
+  }
+
+  out->evt_id = APP_EVT_BT_VOLUME_CHANGED;
+  out->args.bt.vol.vol_per = (uint8_t)vol_per;
+  out->args.bt.vol.vol_abs = (uint8_t)vol_abs;
+  return APP_PROTO_OK;
+}
+
+static app_proto_err_t parse_bt_fmt_fields(const char *obj, size_t len,
+                                           app_evt_t *out) {
+  uint32_t rate = 0;
+  int ch = 0;
+  int bits = 0;
+  bool found = false;
+
+  app_proto_err_t err = json_get_opt_u32(obj, len, "rate", &rate, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+  if (found && rate > APP_PROTO_MAX_RATE) {
+    return APP_PROTO_ERR_RANGE;
+  }
+
+  err = json_get_opt_int(obj, len, "ch", &ch, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+  if (found && (ch < 0 || ch > APP_PROTO_MAX_CHANNELS)) {
+    return APP_PROTO_ERR_RANGE;
+  }
+
+  err = json_get_opt_int(obj, len, "bits", &bits, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+  if (found && (bits < 0 || bits > APP_PROTO_MAX_BITS)) {
+    return APP_PROTO_ERR_RANGE;
+  }
+
+  out->evt_id = APP_EVT_BT_FORMAT_CHANGED;
+  out->args.bt.fmt.sample_rate = rate;
+  out->args.bt.fmt.channels = (uint8_t)ch;
+  out->args.bt.fmt.bits = (uint8_t)bits;
+  return APP_PROTO_OK;
+}
+
+static app_proto_err_t parse_bt_meta_fields(const char *obj, size_t len,
+                                            app_evt_t *out) {
+  int mask = 0;
+  bool found = false;
+
+  app_proto_err_t err = json_get_opt_int(obj, len, "mask", &mask, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+  if (found && (mask < 0 || mask > 255)) {
+    return APP_PROTO_ERR_RANGE;
+  }
+
+  out->evt_id = APP_EVT_BT_METADATA_CHANGED;
+  out->args.bt.meta.meta_mask = (uint8_t)mask;
+
+  err = json_get_opt_str(obj, len, "title", out->args.bt.meta.title,
+                         sizeof(out->args.bt.meta.title), true, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+
+  err = json_get_opt_str(obj, len, "artist", out->args.bt.meta.artist,
+                         sizeof(out->args.bt.meta.artist), true, &found);
+  if (err != APP_PROTO_OK) {
+    return err;
   }
   return APP_PROTO_OK;
 }
@@ -487,8 +612,35 @@ static bool append_json_str(char *out, size_t out_cap, size_t *pos,
 }
 
 /* ====================================================================
- * 2. API - Parser
+ * 2. API - Type detection & Parser
  * ==================================================================== */
+
+app_proto_msg_type_t app_proto_detect_type(const char *line, size_t len) {
+  if (!line || len == 0) {
+    return APP_PROTO_MSG_UNKNOWN;
+  }
+
+  json_val_t val;
+  bool found = false;
+
+  if (json_find_key(line, len, "cmd", &val, &found) != APP_PROTO_OK) {
+    return APP_PROTO_MSG_UNKNOWN;
+  }
+  if (found) {
+    return APP_PROTO_MSG_CMD;
+  }
+
+  if (json_find_key(line, len, "evt", &val, &found) == APP_PROTO_OK && found) {
+    return APP_PROTO_MSG_EVT;
+  }
+
+  if (json_find_key(line, len, "status", &val, &found) == APP_PROTO_OK &&
+      found) {
+    return APP_PROTO_MSG_RESP;
+  }
+
+  return APP_PROTO_MSG_UNKNOWN;
+}
 
 app_proto_err_t app_proto_parse_line(const char *line, size_t len,
                                      app_cmd_origin_t origin, int client_fd,
@@ -501,7 +653,6 @@ app_proto_err_t app_proto_parse_line(const char *line, size_t len,
   out->origin = origin;
   out->client_fd = client_fd;
 
-  /* Opcjonalne ID zapytania (przydatne do korelacji ACK/NACK) */
   json_val_t id_val;
   bool id_found = false;
   app_proto_err_t err = json_find_key(line, len, "id", &id_val, &id_found);
@@ -515,7 +666,6 @@ app_proto_err_t app_proto_parse_line(const char *line, size_t len,
     }
   }
 
-  /* Wymagana nazwa komendy */
   char cmd_str[32];
   err = json_get_req_str(line, len, "cmd", cmd_str, sizeof(cmd_str), false);
   if (err != APP_PROTO_OK) {
@@ -562,6 +712,44 @@ app_proto_err_t app_proto_parse_line(const char *line, size_t len,
 
   } else if (strcmp(cmd_str, "play_i2s") == 0) {
     out->cmd_id = APP_CMD_PLAY_I2S_DIN;
+
+    uint32_t rate = 0;
+    bool found = false;
+    err = json_get_opt_u32(line, len, "rate", &rate, &found);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    if (found) {
+      if (rate == 0 || rate > APP_PROTO_MAX_RATE) {
+        return APP_PROTO_ERR_RANGE;
+      }
+      out->args.i2s_din.sample_rate = rate;
+    }
+
+    int ch = 0;
+    err = json_get_opt_int(line, len, "ch", &ch, &found);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    if (found) {
+      if (ch <= 0 || ch > APP_PROTO_MAX_CHANNELS) {
+        return APP_PROTO_ERR_RANGE;
+      }
+      out->args.i2s_din.channels = (uint8_t)ch;
+    }
+
+    int bits = 0;
+    err = json_get_opt_int(line, len, "bits", &bits, &found);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    if (found) {
+      if (bits <= 0 || bits > APP_PROTO_MAX_BITS) {
+        return APP_PROTO_ERR_RANGE;
+      }
+      out->args.i2s_din.bits = (uint8_t)bits;
+    }
+
   } else if (strcmp(cmd_str, "play") == 0) {
     out->cmd_id = APP_CMD_PLAY;
   } else if (strcmp(cmd_str, "stop") == 0) {
@@ -587,6 +775,36 @@ app_proto_err_t app_proto_parse_line(const char *line, size_t len,
     out->cmd_id = APP_CMD_GET_STATUS;
   } else if (strcmp(cmd_str, "diag") == 0) {
     out->cmd_id = APP_CMD_GET_DIAG;
+
+  } else if (strcmp(cmd_str, "bt_start") == 0) {
+    out->cmd_id = APP_CMD_BT_START;
+  } else if (strcmp(cmd_str, "bt_stop") == 0) {
+    out->cmd_id = APP_CMD_BT_STOP;
+  } else if (strcmp(cmd_str, "bt_play") == 0) {
+    out->cmd_id = APP_CMD_BT_PLAY;
+  } else if (strcmp(cmd_str, "bt_pause") == 0) {
+    out->cmd_id = APP_CMD_BT_PAUSE;
+  } else if (strcmp(cmd_str, "bt_audio_stop") == 0) {
+    out->cmd_id = APP_CMD_BT_STOP_AUDIO;
+  } else if (strcmp(cmd_str, "bt_set_vol") == 0) {
+    out->cmd_id = APP_CMD_BT_SET_VOLUME;
+
+    int vol = 0;
+    err = json_get_req_int(line, len, "val", &vol);
+    if (err != APP_PROTO_OK) {
+      return err;
+    }
+    if (vol < 0 || vol > 100) {
+      return APP_PROTO_ERR_RANGE;
+    }
+    out->args.audio.volume = (uint8_t)vol;
+
+  } else if (strcmp(cmd_str, "bt_get_vol") == 0) {
+    out->cmd_id = APP_CMD_BT_GET_VOLUME;
+  } else if (strcmp(cmd_str, "bt_get_meta") == 0) {
+    out->cmd_id = APP_CMD_BT_GET_METADATA;
+  } else if (strcmp(cmd_str, "bt_get_fmt") == 0) {
+    out->cmd_id = APP_CMD_BT_GET_AUDIO_FORMAT;
   } else {
     return APP_PROTO_ERR_UNKNOWN_CMD;
   }
@@ -594,9 +812,189 @@ app_proto_err_t app_proto_parse_line(const char *line, size_t len,
   return APP_PROTO_OK;
 }
 
+app_proto_err_t app_proto_parse_evt(const char *line, size_t len,
+                                    app_evt_t *out) {
+  if (!line || !out || len == 0) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+
+  memset(out, 0, sizeof(*out));
+
+  bool ts_found = false;
+  app_proto_err_t err =
+      json_get_opt_u32(line, len, "ts", &out->timestamp_ms, &ts_found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+
+  /* 1. Event asynchroniczny z WROOM ("evt") */
+  char evt_str[32];
+  bool evt_found = false;
+  err = json_get_opt_str(line, len, "evt", evt_str, sizeof(evt_str), false,
+                         &evt_found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+
+  if (evt_found) {
+    if (strcmp(evt_str, "bt_connecting") == 0) {
+      out->evt_id = APP_EVT_BT_CONNECTING;
+    } else if (strcmp(evt_str, "bt_connected") == 0) {
+      out->evt_id = APP_EVT_BT_CONNECTED;
+    } else if (strcmp(evt_str, "bt_disconnecting") == 0) {
+      out->evt_id = APP_EVT_BT_DISCONNECTING;
+    } else if (strcmp(evt_str, "bt_disconnected") == 0) {
+      out->evt_id = APP_EVT_BT_DISCONNECTED;
+    } else if (strcmp(evt_str, "audio_vol_changed") == 0) {
+      return parse_bt_vol_fields(line, len, out);
+    } else if (strcmp(evt_str, "audio_fmt_changed") == 0) {
+      return parse_bt_fmt_fields(line, len, out);
+    } else if (strcmp(evt_str, "audio_meta_changed") == 0) {
+      return parse_bt_meta_fields(line, len, out);
+    } else if (strcmp(evt_str, "audio_state_changed") == 0) {
+      int st = 0;
+      bool st_found = false;
+      err = json_get_opt_int(line, len, "state", &st, &st_found);
+      if (err != APP_PROTO_OK) {
+        return err;
+      }
+      if (st_found && (st < 0 || st > 255)) {
+        return APP_PROTO_ERR_RANGE;
+      }
+      out->evt_id = APP_EVT_BT_AUDIO_STATE_CHANGED;
+      out->args.bt.audio_state = (uint8_t)st;
+    } else if (strcmp(evt_str, "pipe_state") == 0) {
+      out->evt_id = APP_EVT_BT_PIPE_STATE_CHANGED;
+    } else if (strcmp(evt_str, "pipe_fmt") == 0) {
+      out->evt_id = APP_EVT_BT_PIPE_FORMAT_CHANGED;
+    } else if (strcmp(evt_str, "pipe_err") == 0) {
+      out->evt_id = APP_EVT_BT_PIPE_ERROR;
+    } else {
+      return APP_PROTO_ERR_UNKNOWN_CMD;
+    }
+    return APP_PROTO_OK;
+  }
+
+  /* 2. Odpowiedź ACK/ERR/data z WROOM ("status") */
+  char status_str[16];
+  err = json_get_req_str(line, len, "status", status_str, sizeof(status_str),
+                         false);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+
+  uint32_t req_id = 0;
+  bool id_found = false;
+  err = json_get_opt_u32(line, len, "id", &req_id, &id_found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+
+  if (strcmp(status_str, "err") == 0) {
+    char msg_tmp[64] = {0};
+    bool msg_found = false;
+    (void)json_get_opt_str(line, len, "msg", msg_tmp, sizeof(msg_tmp), true,
+                           &msg_found);
+    out->evt_id = APP_EVT_BT_CMD_ERR;
+    out->args.bt.resp.req_id = req_id;
+    strlcpy(out->args.bt.resp.msg, msg_tmp, sizeof(out->args.bt.resp.msg));
+    return APP_PROTO_OK;
+  }
+
+  if (strcmp(status_str, "ok") != 0) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+
+  json_val_t data_val;
+  bool data_found = false;
+  err = json_find_key(line, len, "data", &data_val, &data_found);
+  if (err != APP_PROTO_OK) {
+    return err;
+  }
+
+  if (data_found && data_val.type == JSON_VAL_OBJECT) {
+    json_val_t probe;
+    bool has_key = false;
+
+    if (json_find_key(data_val.ptr, data_val.len, "vol_per", &probe,
+                      &has_key) == APP_PROTO_OK &&
+        has_key) {
+      return parse_bt_vol_fields(data_val.ptr, data_val.len, out);
+    }
+    if (json_find_key(data_val.ptr, data_val.len, "rate", &probe, &has_key) ==
+            APP_PROTO_OK &&
+        has_key) {
+      return parse_bt_fmt_fields(data_val.ptr, data_val.len, out);
+    }
+    if (json_find_key(data_val.ptr, data_val.len, "mask", &probe, &has_key) ==
+            APP_PROTO_OK &&
+        has_key) {
+      return parse_bt_meta_fields(data_val.ptr, data_val.len, out);
+    }
+  }
+
+  out->evt_id = APP_EVT_BT_CMD_ACK;
+  out->args.bt.resp.req_id = req_id;
+  return APP_PROTO_OK;
+}
+
 /* ====================================================================
  * 3. API - Serializer (always terminated with '\n')
  * ==================================================================== */
+
+int app_proto_serialize_cmd(const app_cmd_t *cmd, char *out, size_t out_cap) {
+  if (!cmd) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  if (!out || out_cap == 0) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  int len = 0;
+  unsigned long id = (unsigned long)cmd->req_id;
+
+  switch (cmd->cmd_id) {
+  case APP_CMD_BT_START:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"bt_start\"}\n", id);
+    break;
+  case APP_CMD_BT_STOP:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"bt_stop\"}\n", id);
+    break;
+  case APP_CMD_BT_PLAY:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"play\"}\n", id);
+    break;
+  case APP_CMD_BT_PAUSE:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"pause\"}\n", id);
+    break;
+  case APP_CMD_BT_STOP_AUDIO:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"stop\"}\n", id);
+    break;
+  case APP_CMD_BT_SET_VOLUME:
+    if (cmd->args.audio.volume > 100) {
+      return APP_PROTO_ERR_RANGE;
+    }
+    len =
+        snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"set_vol\",\"val\":%u}\n",
+                 id, (unsigned int)cmd->args.audio.volume);
+    break;
+  case APP_CMD_BT_GET_VOLUME:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"get_vol\"}\n", id);
+    break;
+  case APP_CMD_BT_GET_METADATA:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"get_meta\"}\n", id);
+    break;
+  case APP_CMD_BT_GET_AUDIO_FORMAT:
+    len = snprintf(out, out_cap, "{\"id\":%lu,\"cmd\":\"get_fmt\"}\n", id);
+    break;
+  default:
+    return APP_PROTO_ERR_UNKNOWN_CMD;
+  }
+
+  if (len < 0) {
+    return APP_PROTO_ERR_SYNTAX;
+  }
+  return ((size_t)len >= out_cap) ? APP_PROTO_ERR_BUF_TOO_SMALL : len;
+}
 
 int app_proto_serialize_ok(const app_cmd_t *cmd, char *out, size_t out_cap) {
   if (!out || out_cap == 0) {
@@ -609,10 +1007,7 @@ int app_proto_serialize_ok(const app_cmd_t *cmd, char *out, size_t out_cap) {
   if (len < 0) {
     return APP_PROTO_ERR_SYNTAX;
   }
-  if ((size_t)len >= out_cap) {
-    return APP_PROTO_ERR_BUF_TOO_SMALL;
-  }
-  return len;
+  return ((size_t)len >= out_cap) ? APP_PROTO_ERR_BUF_TOO_SMALL : len;
 }
 
 int app_proto_serialize_err(const app_cmd_t *cmd, app_proto_err_t err,
@@ -628,10 +1023,7 @@ int app_proto_serialize_err(const app_cmd_t *cmd, app_proto_err_t err,
   if (len < 0) {
     return APP_PROTO_ERR_SYNTAX;
   }
-  if ((size_t)len >= out_cap) {
-    return APP_PROTO_ERR_BUF_TOO_SMALL;
-  }
-  return len;
+  return ((size_t)len >= out_cap) ? APP_PROTO_ERR_BUF_TOO_SMALL : len;
 }
 
 int app_proto_serialize_evt(const app_evt_t *evt, char *out, size_t out_cap) {
@@ -642,67 +1034,162 @@ int app_proto_serialize_evt(const app_evt_t *evt, char *out, size_t out_cap) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
-  int len = 0;
+  size_t pos = 0;
   unsigned long ts = (unsigned long)evt->timestamp_ms;
+  bool ok = false;
 
   switch (evt->evt_id) {
   case APP_EVT_PIPELINE_STATE_CHANGED:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"pipe_state\",\"ts\":%lu,\"state\":%d}\n", ts,
-                   (int)evt->args.pipeline.new_state);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"pipe_state\",\"ts\":%lu,\"state\":%d}\n", ts,
+                    (int)evt->args.pipeline.new_state);
     break;
   case APP_EVT_PIPELINE_FORMAT_CHANGED:
-    len = snprintf(out, out_cap, "{\"evt\":\"pipe_fmt\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"pipe_fmt\",\"ts\":%lu}\n",
+                    ts);
     break;
   case APP_EVT_PIPELINE_EOS:
-    len = snprintf(out, out_cap, "{\"evt\":\"pipe_eos\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"pipe_eos\",\"ts\":%lu}\n",
+                    ts);
     break;
   case APP_EVT_PIPELINE_ERROR:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"pipe_err\",\"ts\":%lu,\"code\":%d}\n", ts,
-                   (int)evt->args.err.code);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"pipe_err\",\"ts\":%lu,\"code\":%d}\n", ts,
+                    (int)evt->args.err.code);
     break;
   case APP_EVT_WIFI_GOT_IP:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_got_ip\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"wifi_got_ip\",\"ts\":%lu}\n", ts);
     break;
   case APP_EVT_WIFI_LOST_IP:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_lost_ip\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"wifi_lost_ip\",\"ts\":%lu}\n", ts);
     break;
   case APP_EVT_WIFI_CONNECTED:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_conn\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"wifi_conn\",\"ts\":%lu}\n",
+                    ts);
     break;
   case APP_EVT_WIFI_DISCONNECTED:
-    len = snprintf(out, out_cap, "{\"evt\":\"wifi_disc\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"wifi_disc\",\"ts\":%lu}\n",
+                    ts);
     break;
   case APP_EVT_CTRL_SRV_NEW_CLIENT:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"srv_client_new\",\"ts\":%lu,\"fd\":%d}\n", ts,
-                   evt->args.ctrl_srv.client_fd);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"srv_client_new\",\"ts\":%lu,\"fd\":%d}\n", ts,
+                    evt->args.ctrl_srv.client_fd);
     break;
   case APP_EVT_CTRL_SRV_DELETE_CLIENT:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"srv_client_del\",\"ts\":%lu,\"fd\":%d}\n", ts,
-                   evt->args.ctrl_srv.client_fd);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"srv_client_del\",\"ts\":%lu,\"fd\":%d}\n", ts,
+                    evt->args.ctrl_srv.client_fd);
     break;
   case APP_EVT_DESTROY_REQ:
-    len = snprintf(out, out_cap, "{\"evt\":\"destroy_req\",\"ts\":%lu}\n", ts);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"destroy_req\",\"ts\":%lu}\n", ts);
     break;
   case APP_EVT_AUDIO_VOLUME_CHANGED:
-    len = snprintf(out, out_cap,
-                   "{\"evt\":\"vol_changed\",\"ts\":%lu,\"vol\":%u}\n", ts,
-                   (unsigned int)evt->args.audio.new_volume);
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"vol_changed\",\"ts\":%lu,\"vol\":%u}\n", ts,
+                    (unsigned int)evt->args.audio.new_volume);
+    break;
+  case APP_EVT_AUDIO_SOURCE_CHANGED:
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"audio_src\",\"ts\":%lu}\n",
+                    ts);
+    break;
+  case APP_EVT_AUDIO_EOS:
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"audio_eos\",\"ts\":%lu}\n",
+                    ts);
+    break;
+  case APP_EVT_AUDIO_ERROR:
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"audio_err\",\"ts\":%lu}\n",
+                    ts);
+    break;
+  case APP_EVT_AUDIO_FORMAT_CHANGED:
+    ok = append_fmt(out, out_cap, &pos, "{\"evt\":\"audio_fmt\",\"ts\":%lu}\n",
+                    ts);
+    break;
+  case APP_EVT_AUDIO_STATE_CHANGED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"audio_state\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_CONNECTING:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_connecting\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_CONNECTED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_connected\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_DISCONNECTING:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_disconnecting\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_DISCONNECTED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_disconnected\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_VOLUME_CHANGED:
+    ok = append_fmt(
+        out, out_cap, &pos,
+        "{\"evt\":\"bt_vol\",\"ts\":%lu,\"vol_per\":%u,\"vol_abs\":%u}\n", ts,
+        (unsigned int)evt->args.bt.vol.vol_per,
+        (unsigned int)evt->args.bt.vol.vol_abs);
+    break;
+  case APP_EVT_BT_FORMAT_CHANGED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_fmt\",\"ts\":%lu,\"rate\":%lu,\"ch\":%u,"
+                    "\"bits\":%u}\n",
+                    ts, (unsigned long)evt->args.bt.fmt.sample_rate,
+                    (unsigned int)evt->args.bt.fmt.channels,
+                    (unsigned int)evt->args.bt.fmt.bits);
+    break;
+  case APP_EVT_BT_METADATA_CHANGED:
+    ok =
+        append_fmt(out, out_cap, &pos,
+                   "{\"evt\":\"bt_meta\",\"ts\":%lu,\"mask\":%u,\"title\":", ts,
+                   (unsigned int)evt->args.bt.meta.meta_mask) &&
+        append_json_str(out, out_cap, &pos, evt->args.bt.meta.title,
+                        sizeof(evt->args.bt.meta.title)) &&
+        append_fmt(out, out_cap, &pos, ",\"artist\":") &&
+        append_json_str(out, out_cap, &pos, evt->args.bt.meta.artist,
+                        sizeof(evt->args.bt.meta.artist)) &&
+        append_fmt(out, out_cap, &pos, "}\n");
+    break;
+  case APP_EVT_BT_AUDIO_STATE_CHANGED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_audio_state\",\"ts\":%lu,\"state\":%u}\n",
+                    ts, (unsigned int)evt->args.bt.audio_state);
+    break;
+  case APP_EVT_BT_PIPE_STATE_CHANGED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_pipe_state\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_PIPE_FORMAT_CHANGED:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_pipe_fmt\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_PIPE_ERROR:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_pipe_err\",\"ts\":%lu}\n", ts);
+    break;
+  case APP_EVT_BT_CMD_ACK:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_ack\",\"ts\":%lu,\"id\":%lu}\n", ts,
+                    (unsigned long)evt->args.bt.resp.req_id);
+    break;
+  case APP_EVT_BT_CMD_ERR:
+    ok = append_fmt(out, out_cap, &pos,
+                    "{\"evt\":\"bt_err\",\"ts\":%lu,\"id\":%lu,\"msg\":", ts,
+                    (unsigned long)evt->args.bt.resp.req_id) &&
+         append_json_str(out, out_cap, &pos, evt->args.bt.resp.msg,
+                         sizeof(evt->args.bt.resp.msg)) &&
+         append_fmt(out, out_cap, &pos, "}\n");
     break;
   default:
     return APP_PROTO_ERR_UNKNOWN_CMD;
   }
 
-  if (len < 0) {
-    return APP_PROTO_ERR_SYNTAX;
-  }
-  if ((size_t)len >= out_cap) {
-    return APP_PROTO_ERR_BUF_TOO_SMALL;
-  }
-  return len;
+  return ok ? (int)pos : APP_PROTO_ERR_BUF_TOO_SMALL;
 }
 
 int app_proto_serialize_status(const app_status_t *status, char *out,
@@ -747,8 +1234,38 @@ int app_proto_serialize_status(const app_status_t *status, char *out,
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 
-  if (!append_fmt(out, out_cap, &pos, ",\"codec\":\"%s\"}}}\n",
-                  codec_to_str(status->net_radio.codec))) {
+  if (!append_fmt(
+          out, out_cap, &pos,
+          ",\"codec\":\"%s\"},\"i2s\":{\"active\":%s},"
+          "\"bt\":{\"state\":%d,\"audio_state\":%u,"
+          "\"vol_per\":%u,\"vol_abs\":%u,"
+          "\"fmt\":{\"rate\":%lu,\"ch\":%u,\"bits\":%u},"
+          "\"meta\":{\"mask\":%u,\"title\":",
+          codec_to_str(status->net_radio.codec),
+          status->i2s_din.active ? "true" : "false", (int)status->bt.state,
+          (unsigned int)status->bt.audio_state,
+          (unsigned int)status->bt.vol_per, (unsigned int)status->bt.vol_abs,
+          (unsigned long)status->bt.sample_rate,
+          (unsigned int)status->bt.channels, (unsigned int)status->bt.bits,
+          (unsigned int)status->bt.meta_mask)) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_json_str(out, out_cap, &pos, status->bt.title,
+                       sizeof(status->bt.title))) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_fmt(out, out_cap, &pos, ",\"artist\":")) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_json_str(out, out_cap, &pos, status->bt.artist,
+                       sizeof(status->bt.artist))) {
+    return APP_PROTO_ERR_BUF_TOO_SMALL;
+  }
+
+  if (!append_fmt(out, out_cap, &pos, "}}}}\n")) {
     return APP_PROTO_ERR_BUF_TOO_SMALL;
   }
 

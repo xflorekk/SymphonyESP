@@ -10,7 +10,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -32,11 +31,14 @@ typedef enum {
   CTRL_UART_ERR_FAIL = -5,
 } ctrl_uart_err_t;
 
+/* W ctrl_uart.h: */
 typedef void (*ctrl_uart_on_cmd_cb_t)(void *user_ctx, const app_cmd_t *cmd);
+typedef void (*ctrl_uart_on_evt_cb_t)(void *user_ctx, const app_evt_t *evt);
 
 typedef struct {
   uart_t uart;
-  ctrl_uart_on_cmd_cb_t on_cmd;
+  ctrl_uart_on_cmd_cb_t on_cmd; /* może być NULL */
+  ctrl_uart_on_evt_cb_t on_evt; /* na S3: app_ctrl_uart_on_evt_cb */
   void *user_ctx;
 } ctrl_uart_cfg_t;
 
