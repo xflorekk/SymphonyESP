@@ -28,54 +28,31 @@ _Static_assert(sizeof(struct ctrl_uart_s) <= CTRL_UART_STORAGE_SIZE,
 
 /* ---- Helpers ---- */
 
-static void send_err_resp(ctrl_uart_t cu, const app_cmd_t *cmd,
-                          app_proto_err_t err) {
-  char buf[CTRL_UART_TX_RESP_MAX];
-  int n = app_proto_serialize_err(cmd, err, buf, sizeof(buf));
-  if (n > 0) {
-    ctrl_uart_send(cu, (const uint8_t *)buf, (size_t)n);
-  }
-}
-
 static void process_line(ctrl_uart_t cu, const char *line, size_t len) {
   cu->diag.rx_lines++;
 
-  app_proto_msg_type_t mtype = app_proto_detect_type(line, len);
-  if (mtype == APP_PROTO_MSG_EVT || mtype == APP_PROTO_MSG_RESP) {
-    app_evt_t evt = {0};
-    app_proto_err_t perr = app_proto_parse_evt(line, len, &evt);
-    if (perr != APP_PROTO_OK) {
-      cu->diag.rx_parse_err++;
-      CTRL_LOGW("evt parse err: %s", app_proto_err_to_str(perr));
-      return; /* NIE odsyłamy błędu do WROOM-a */
-    }
+  app_proto_bt_rx_type_t rx_type = APP_PROTO_BT_RX_UNKNOWN;
+  app_evt_t evt = {0};
+  app_err_code_t perr = app_proto_bt_parse_rx(line, len, &rx_type, &evt);
+  if (perr != APP_ERR_OK) {
+    cu->diag.rx_parse_err++;
+    CTRL_LOGW("bt rx parse err: %s", app_proto_err_to_str(perr));
+    return; /* Mode C: never reply with errors to WROOM (no echo loops) */
+  }
+
+  if (rx_type == APP_PROTO_BT_RX_EVT) {
     if (cu->cfg.on_evt) {
       cu->cfg.on_evt(cu->cfg.user_ctx, &evt);
     }
     return;
   }
 
-  if (mtype == APP_PROTO_MSG_CMD) {
-    app_cmd_t cmd = {0};
-    app_proto_err_t perr =
-        app_proto_parse_line(line, len, APP_CMD_ORIGIN_UART, -1, &cmd);
-    if (perr != APP_PROTO_OK) {
-      cu->diag.rx_parse_err++;
-      CTRL_LOGW("cmd parse err: %s", app_proto_err_to_str(perr));
-      send_err_resp(cu, &cmd, perr);
-      return;
-    }
-    if (cu->cfg.on_cmd) {
-      cu->cfg.on_cmd(cu->cfg.user_ctx, &cmd);
-      cu->diag.cmd_sent_ok++;
-    }
-    /* Brak send_ok_resp() — na S3 odpowiedź wysyła unicast_reply() w app.c */
+  if (rx_type == APP_PROTO_BT_RX_IGNORED) {
     return;
   }
 
   cu->diag.rx_parse_err++;
-  CTRL_LOGW("unknown/invalid UART frame");
-  /* NIE odsyłamy błędu — chroni przed pętlą echo z WROOM-em */
+  CTRL_LOGW("unknown/unexpected UART frame");
 }
 
 static void handle_rx_byte(ctrl_uart_t cu, uint8_t b) {
@@ -83,7 +60,6 @@ static void handle_rx_byte(ctrl_uart_t cu, uint8_t b) {
     if (cu->rx_overflow) {
       cu->rx_overflow = false;
       cu->rx_len = 0;
-      // send_err_resp(cu, NULL, APP_PROTO_ERR_BUF_TOO_SMALL);
       return;
     }
 
@@ -153,7 +129,7 @@ static void ctrl_uart_task(void *arg) {
 
 ctrl_uart_err_t ctrl_uart_init(ctrl_uart_storage_handle_t *storage,
                                const ctrl_uart_cfg_t *cfg, ctrl_uart_t *out) {
-  if (!storage || !cfg || !out || !cfg->uart || !(cfg->on_cmd || cfg->on_evt)) {
+  if (!storage || !cfg || !out || !cfg->uart || !cfg->on_evt) {
     return CTRL_UART_ERR_INVALID_ARG;
   }
   *out = NULL;

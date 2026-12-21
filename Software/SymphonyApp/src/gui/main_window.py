@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models.device import Device
-from ..models.enums import Codec, AppState
+from ..models.enums import AudioSource, BtConnState, Codec, PlayState
 
 from ..network.ssdp_client import SSDPClient
 from ..network.tcp_client import TCPClient
@@ -56,6 +56,7 @@ class MainWindow(QMainWindow):
         self.audio_server: AudioServer | None = None
 
         self.selected_audio_file: str | None = None
+        self._pending_phase2: dict[int, tuple] = {}
 
         self.setWindowTitle("SymphonyApp")
         self.resize(950, 900)
@@ -889,16 +890,17 @@ class MainWindow(QMainWindow):
         )
 
         # Commands not implemented in the current ESP32 firmware.
-        for button in (
-            self.play_button,
-            self.i2s_button,
-            self.diag_button
-        ):
-            button.setEnabled(False)
-            button.setToolTip(
-                "Not implemented in ESP32 firmware"
-            )
+        self.play_button.setEnabled(False)
+        self.play_button.setToolTip(
+            "Use source buttons (two-phase src_* + *_cfg) or Resume"
+        )
 
+        self.diag_button.setToolTip(
+            "Fetch mediator diagnostics and uptime"
+        )
+        self.i2s_button.setToolTip(
+            "Two-phase: src_bt + bt_cfg (I2S DIN pending in pipe)"
+        )
         self.pause_button.setToolTip(
             "Pause active playback"
         )
@@ -906,7 +908,7 @@ class MainWindow(QMainWindow):
             "Resume paused playback"
         )
         self.local_play_button.setToolTip(
-            "Start the audio server and request playback on ESP32"
+            "Start the audio server and send src_server + server_cfg"
         )
 
     # ==================================================
@@ -1090,6 +1092,7 @@ class MainWindow(QMainWindow):
 
     def disconnect_device(self) -> None:
 
+        self._pending_phase2.clear()
         self.stop_audio_server()
 
         if self.tcp_client is not None:
@@ -1202,6 +1205,36 @@ class MainWindow(QMainWindow):
             )
 
             return False
+
+    def send_two_phase_command(
+        self,
+        phase1_factory,
+        phase2_factory,
+        on_phase1_fail=None
+    ) -> bool:
+
+        client = self.tcp_client
+
+        if client is None or not client.is_connected():
+            self.log("Device is not connected")
+            return False
+
+        try:
+            phase1_cmd = phase1_factory(client.next_request_id())
+        except Exception as error:
+            self.log(f"Command error: {error}")
+            return False
+
+        self._pending_phase2[phase1_cmd.req_id] = (
+            phase2_factory,
+            on_phase1_fail
+        )
+
+        if not self.send_command(phase1_cmd):
+            self._pending_phase2.pop(phase1_cmd.req_id, None)
+            return False
+
+        return True
 
     # ==================================================
     # Local audio file
@@ -1398,16 +1431,17 @@ class MainWindow(QMainWindow):
                 True
             )
 
-            # Tell ESP32 where to obtain audio data.
+            # Phase 1: select server source; Phase 2: send server_cfg after ACK.
 
-            sent = self.send_simple_command(
-                lambda req_id:
-                    Command.play_tcp_stream(
-                        req_id,
-                        local_ip,
-                        port,
-                        codec
-                    )
+            sent = self.send_two_phase_command(
+                Command.src_server,
+                lambda req_id: Command.server_cfg(
+                    req_id,
+                    local_ip,
+                    port,
+                    codec
+                ),
+                on_phase1_fail=self.stop_audio_server
             )
 
             if not sent:
@@ -1485,14 +1519,14 @@ class MainWindow(QMainWindow):
 
             return
 
-        sent = self.send_simple_command(
-            lambda req_id:
-                Command.play_tcp_stream(
-                    req_id,
-                    host,
-                    port,
-                    codec
-                )
+        sent = self.send_two_phase_command(
+            Command.src_server,
+            lambda req_id: Command.server_cfg(
+                req_id,
+                host,
+                port,
+                codec
+            )
         )
 
         if sent:
@@ -1527,13 +1561,13 @@ class MainWindow(QMainWindow):
 
             return
 
-        sent = self.send_simple_command(
-            lambda req_id:
-                Command.play_net_radio(
-                    req_id,
-                    url,
-                    codec
-                )
+        sent = self.send_two_phase_command(
+            Command.src_net_radio,
+            lambda req_id: Command.net_radio_cfg(
+                req_id,
+                url,
+                codec
+            )
         )
 
         if sent:
@@ -1542,8 +1576,9 @@ class MainWindow(QMainWindow):
 
     def play_i2s(self) -> None:
 
-        sent = self.send_simple_command(
-            Command.play_i2s_din
+        sent = self.send_two_phase_command(
+            Command.src_bt,
+            Command.bt_cfg
         )
 
         if sent:
@@ -1710,12 +1745,23 @@ class MainWindow(QMainWindow):
                 f"(ID: {response.req_id})"
             )
 
+            pending = self._pending_phase2.pop(response.req_id, None)
+            if pending is not None:
+                phase2_factory, _on_fail = pending
+                self.send_simple_command(phase2_factory)
+
         elif response.response_type == ResponseType.ERROR:
 
             self.log(
                 f"Device reported error: "
                 f"{response.get_error_message()}"
             )
+
+            pending = self._pending_phase2.pop(response.req_id, None)
+            if pending is not None:
+                _phase2_factory, on_fail = pending
+                if on_fail is not None:
+                    on_fail()
 
         elif response.response_type == ResponseType.EVENT:
 
@@ -1752,7 +1798,7 @@ class MainWindow(QMainWindow):
             )
 
             self.state_label.setText(
-                status.app_state.name
+                f"{status.play_state.name}"
             )
 
             self.update_volume_display(
@@ -1767,33 +1813,31 @@ class MainWindow(QMainWindow):
                 f"{audio_format.bits} bit"
             )
 
-            self.uptime_label.setText(
-                self.format_uptime(
-                    status.uptime_ms
-                )
-            )
-
-            if status.tcp_stream.active:
-
+            if status.active_src == AudioSource.SERVER:
                 tcp = status.tcp_stream
+                if tcp.configured:
+                    self.source_label.setText(
+                        f"SERVER ({tcp.host}:{tcp.port}, {tcp.codec.name})"
+                    )
+                else:
+                    self.source_label.setText("SERVER (unconfigured)")
 
+            elif status.active_src == AudioSource.NET_RADIO:
+                radio = status.net_radio
+                if radio.configured:
+                    self.source_label.setText(
+                        f"NET_RADIO ({radio.codec.name})"
+                    )
+                else:
+                    self.source_label.setText("NET_RADIO (unconfigured)")
+
+            elif status.active_src == AudioSource.BT:
                 self.source_label.setText(
-                    f"TCP stream "
-                    f"({tcp.host}:{tcp.port}, "
-                    f"{tcp.codec.name})"
-                )
-
-            elif status.net_radio.active:
-
-                self.source_label.setText(
-                    "Internet radio"
+                    f"BT ({status.bt.conn_state.name})"
                 )
 
             else:
-
-                self.source_label.setText(
-                    "No active TCP or radio stream"
-                )
+                self.source_label.setText("NONE")
 
         except (ValueError, KeyError, TypeError) as error:
 
@@ -1823,98 +1867,112 @@ class MainWindow(QMainWindow):
 
         try:
 
-            if event == "pipe_state":
+            if event == "audio_src":
 
-                state = AppState(
-                    data["state"]
-                )
-
-                self.state_label.setText(
-                    state.name
-                )
+                src = AudioSource[str(data["src"]).upper()]
 
                 if status is not None:
+                    status.active_src = src
 
-                    status.app_state = state
+                self.source_label.setText(src.name)
+                self.log(f"Audio source: {src.name}")
 
-                self.log(
-                    f"Playback state: {state.name}"
-                )
+            elif event == "audio_state":
 
-            elif event == "vol_changed":
+                state = PlayState[str(data["state"]).upper()]
 
-                volume = int(
-                    data["vol"]
-                )
+                self.state_label.setText(state.name)
 
                 if status is not None:
+                    status.play_state = state
 
+                self.log(f"Playback state: {state.name}")
+
+            elif event == "audio_vol":
+
+                volume = int(data["vol"])
+
+                if status is not None:
                     status.volume = volume
 
-                self.update_volume_display(
-                    volume
-                )
+                self.update_volume_display(volume)
+                self.log(f"Volume changed to {volume}")
+
+            elif event == "audio_fmt":
+
+                rate = int(data["rate"])
+                ch = int(data["ch"])
+                bits = int(data["bits"])
+
+                if status is not None:
+                    status.audio_format.sample_rate = rate
+                    status.audio_format.channels = ch
+                    status.audio_format.bits = bits
+
+                self.format_label.setText(f"{rate} Hz, {ch} ch, {bits} bit")
+                self.log(f"Audio format: {rate} Hz, {ch} ch, {bits} bit")
+
+            elif event == "audio_meta":
 
                 self.log(
-                    f"Volume changed to {volume}"
+                    f"Audio meta: title={data.get('title', '')!r} "
+                    f"artist={data.get('artist', '')!r}"
                 )
 
-            elif event == "pipe_fmt":
+            elif event == "audio_eos":
 
-                self.send_simple_command(
-                    Command.get_status
-                )
-
-            elif event == "pipe_eos":
-
-                self.log(
-                    "End of audio stream"
-                )
-
+                self.log("End of audio stream")
                 self.stop_audio_server()
 
-            elif event == "pipe_err":
+            elif event == "audio_error":
 
                 self.log(
-                    f"Pipeline error: "
-                    f"{data.get('code')}"
+                    f"Audio error: [{data.get('code')}] "
+                    f"{data.get('msg')} (subcode={data.get('subcode')})"
                 )
 
-            elif event == "srv_client_new":
+            elif event == "bt_conn":
+
+                bt_state = BtConnState[str(data["state"]).upper()]
+
+                if status is not None:
+                    status.bt.conn_state = bt_state
+
+                self.log(f"BT connection: {bt_state.name}")
+
+            elif event == "bt_audio_state":
+
+                bt_play = PlayState[str(data["state"]).upper()]
+
+                if status is not None:
+                    status.bt.audio_state = bt_play
+
+                self.log(f"BT audio state: {bt_play.name}")
+
+            elif event == "bt_audio_vol":
 
                 self.log(
-                    f"New TCP client connected "
-                    f"(FD: {data.get('fd')})"
+                    f"BT volume: {data.get('vol_per')}% "
+                    f"({data.get('vol_abs')}/127)"
                 )
 
-            elif event == "srv_client_del":
+            elif event == "bt_audio_fmt":
 
                 self.log(
-                    f"TCP client disconnected "
-                    f"(FD: {data.get('fd')})"
+                    f"BT format: {data.get('rate')} Hz, "
+                    f"{data.get('ch')} ch, {data.get('bits')} bit"
                 )
 
-            elif event == "wifi_conn":
+            elif event == "bt_audio_meta":
 
-                self.log("ESP32 Wi-Fi connected")
-
-            elif event == "wifi_disc":
-
-                self.log("ESP32 Wi-Fi disconnected")
-
-            elif event == "wifi_got_ip":
-
-                self.log("ESP32 obtained IP address")
-
-            elif event == "wifi_lost_ip":
-
-                self.log("ESP32 lost IP address")
+                self.log(
+                    f"BT meta: title={data.get('title', '')!r} "
+                    f"artist={data.get('artist', '')!r}"
+                )
 
             else:
 
-                self.log(
-                    f"Device event: {event}"
-                )
+                self.log(f"Device event: {event}")
 
         except (ValueError, KeyError, TypeError) as error:
 
@@ -1931,6 +1989,11 @@ class MainWindow(QMainWindow):
         response: Response
     ) -> None:
 
+        if "uptime_s" in response.data:
+            self.uptime_label.setText(
+                self.format_uptime(int(response.data["uptime_s"]))
+            )
+
         self.log("Device diagnostics:")
 
         for key, value in response.data.items():
@@ -1945,10 +2008,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def format_uptime(
-        uptime_ms: int
+        total_seconds: int
     ) -> str:
-
-        total_seconds = uptime_ms // 1000
 
         hours, remainder = divmod(
             total_seconds,

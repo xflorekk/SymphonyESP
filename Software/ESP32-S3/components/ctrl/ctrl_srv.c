@@ -116,9 +116,8 @@ static void emit_client_evt(ctrl_srv_t srv, app_evt_id_t evt_id, int fd) {
     return;
   }
   app_evt_t evt = {
-      .evt_id = evt_id,
-      .timestamp_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
-      .args.ctrl_srv.client_fd = fd,
+      .id = evt_id,
+      .args.client.fd = fd,
   };
   srv->cfg.on_evt(srv->cfg.user_ctx, &evt);
 }
@@ -238,7 +237,7 @@ static void check_idle_clients(ctrl_srv_t srv) {
   for (int i = 0; i < n_close; i++) {
     CTRL_SRV_LOGI("idle timeout, close fd=%d", to_close[i]);
     close(to_close[i]);
-    emit_client_evt(srv, APP_EVT_CTRL_SRV_DELETE_CLIENT, to_close[i]);
+    emit_client_evt(srv, APP_EVT_CTRL_CLIENT_DEL, to_close[i]);
   }
 }
 
@@ -331,10 +330,11 @@ static void handle_readable_clients(ctrl_srv_t srv, fd_set *read_fds) {
       }
 
       app_cmd_t cmd;
-      app_proto_err_t perr = app_proto_parse_line(
-          line, (size_t)line_len, APP_CMD_ORIGIN_SRV, fd, &cmd);
+      uint32_t req_id = 0;
+      app_err_code_t perr =
+          app_proto_net_parse_cmd(line, (size_t)line_len, &cmd, &req_id);
 
-      if (perr != APP_PROTO_OK) {
+      if (perr != APP_ERR_OK) {
         if (xSemaphoreTake(srv->lock, pdMS_TO_TICKS(SRV_LOCK_TIMEOUT_MS)) ==
             pdTRUE) {
           srv->diag.dropped_lines++;
@@ -342,11 +342,13 @@ static void handle_readable_clients(ctrl_srv_t srv, fd_set *read_fds) {
         }
         char err_buf[128];
         int err_len =
-            app_proto_serialize_err(NULL, perr, err_buf, sizeof(err_buf));
+            app_proto_net_ser_err(err_buf, sizeof(err_buf), req_id, perr, NULL);
         if (err_len > 0) {
           ctrl_srv_send_to(srv, fd, err_buf, (size_t)err_len);
         }
       } else if (srv->cfg.on_cmd) {
+        cmd.origin = APP_CMD_ORIGIN_SRV;
+        cmd.client_fd = fd;
         srv->cfg.on_cmd(srv->cfg.user_ctx, &cmd);
       }
     }
@@ -354,7 +356,7 @@ static void handle_readable_clients(ctrl_srv_t srv, fd_set *read_fds) {
 
   for (int i = 0; i < n_close; i++) {
     close(to_close[i]);
-    emit_client_evt(srv, APP_EVT_CTRL_SRV_DELETE_CLIENT, to_close[i]);
+    emit_client_evt(srv, APP_EVT_CTRL_CLIENT_DEL, to_close[i]);
   }
 }
 
@@ -484,7 +486,7 @@ static void ctrl_srv_task(void *arg) {
 
         CTRL_SRV_LOGI("new client fd=%d ip=%s", new_fd,
                       inet_ntoa(cli_addr.sin_addr));
-        emit_client_evt(srv, APP_EVT_CTRL_SRV_NEW_CLIENT, new_fd);
+        emit_client_evt(srv, APP_EVT_CTRL_CLIENT_ADD, new_fd);
       }
     }
 
@@ -514,7 +516,7 @@ static void ctrl_srv_task(void *arg) {
 
   for (int i = 0; i < n_close; i++) {
     close(to_close[i]);
-    emit_client_evt(srv, APP_EVT_CTRL_SRV_DELETE_CLIENT, to_close[i]);
+    emit_client_evt(srv, APP_EVT_CTRL_CLIENT_DEL, to_close[i]);
   }
 
   srv->running = false;
@@ -687,7 +689,7 @@ ctrl_srv_err_t ctrl_srv_send_to(ctrl_srv_t srv, int fd, const char *data,
 
   if (fd_to_close >= 0) {
     close(fd_to_close);
-    emit_client_evt(srv, APP_EVT_CTRL_SRV_DELETE_CLIENT, fd_to_close);
+    emit_client_evt(srv, APP_EVT_CTRL_CLIENT_DEL, fd_to_close);
   }
   return ret;
 }
@@ -733,7 +735,7 @@ ctrl_srv_err_t ctrl_srv_send_all(ctrl_srv_t srv, const char *data, size_t len) {
 
   for (int i = 0; i < n_close; i++) {
     close(to_close[i]);
-    emit_client_evt(srv, APP_EVT_CTRL_SRV_DELETE_CLIENT, to_close[i]);
+    emit_client_evt(srv, APP_EVT_CTRL_CLIENT_DEL, to_close[i]);
   }
 
   if (sent_cnt == 0 && n_close > 0) {

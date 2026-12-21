@@ -4,8 +4,8 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..models.enums import AppState, Codec
-from ..models.device_status import DeviceStatus
+from ..models.enums import AudioSource, PlayState, BtConnState, Codec
+from ..models.device_status import DeviceStatus, BtStatus
 from ..models.audio_format import AudioFormat
 from ..models.tcp_stream_status import TcpStreamStatus
 from ..models.net_radio_status import NetRadioStatus
@@ -50,8 +50,8 @@ class Response:
 
         elif (
             status == "ok"
-            and "state" in data
-            and "fmt" in data
+            and "active_src" in data
+            and "play_state" in data
             and "vol" in data
         ):
             response_type = ResponseType.STATUS
@@ -79,55 +79,64 @@ class Response:
 
     @staticmethod
     def _parse_enum(enum_class, value):
-
         if isinstance(value, str):
             return enum_class[value.upper()]
-
         return enum_class(value)
 
     def to_device_status(self) -> DeviceStatus:
-
         if self.response_type != ResponseType.STATUS:
             raise ValueError("Response is not a status")
 
-        tcp = self.data["tcp"]
+        server = self.data["server"]
         radio = self.data["radio"]
         audio_format = self.data["fmt"]
+        meta = self.data.get("meta", {})
+        bt = self.data.get("bt", {})
+        bt_fmt = bt.get("fmt", {})
+        bt_meta = bt.get("meta", {})
 
         return DeviceStatus(
-            app_state=self._parse_enum(
-                AppState,
-                self.data["state"]
-            ),
-
-            volume=self.data["vol"],
-
-            tcp_stream=TcpStreamStatus(
-                active=tcp["active"],
-                host=tcp["host"],
-                port=tcp["port"],
-                codec=self._parse_enum(
-                    Codec,
-                    tcp["codec"]
-                )
-            ),
-
-            net_radio=NetRadioStatus(
-                active=radio["active"],
-                url=radio["url"],
-                codec=self._parse_enum(
-                    Codec,
-                    radio["codec"]
-                )
-            ),
-
+            net_up=bool(self.data.get("net_up", False)),
+            active_src=self._parse_enum(AudioSource, self.data["active_src"]),
+            play_state=self._parse_enum(PlayState, self.data["play_state"]),
+            volume=int(self.data["vol"]),
             audio_format=AudioFormat(
-                sample_rate=audio_format["rate"],
-                channels=audio_format["ch"],
-                bits=audio_format["bits"]
+                sample_rate=int(audio_format["rate"]),
+                channels=int(audio_format["ch"]),
+                bits=int(audio_format["bits"]),
             ),
-
-            uptime_ms=self.data["uptime"]
+            title=str(meta.get("title", "")),
+            artist=str(meta.get("artist", "")),
+            meta_mask=int(meta.get("mask", 0)),
+            tcp_stream=TcpStreamStatus(
+                configured=bool(server["configured"]),
+                host=str(server["host"]),
+                port=int(server["port"]),
+                codec=self._parse_enum(Codec, server["codec"]),
+            ),
+            net_radio=NetRadioStatus(
+                configured=bool(radio["configured"]),
+                url=str(radio["url"]),
+                codec=self._parse_enum(Codec, radio["codec"]),
+            ),
+            bt=BtStatus(
+                conn_state=self._parse_enum(
+                    BtConnState, bt.get("conn", "disconnected")
+                ),
+                audio_state=self._parse_enum(
+                    PlayState, bt.get("audio_state", "idle")
+                ),
+                vol_per=int(bt.get("vol_per", 0)),
+                vol_abs=int(bt.get("vol_abs", 0)),
+                audio_format=AudioFormat(
+                    sample_rate=int(bt_fmt.get("rate", 0)),
+                    channels=int(bt_fmt.get("ch", 0)),
+                    bits=int(bt_fmt.get("bits", 0)),
+                ),
+                title=str(bt_meta.get("title", "")),
+                artist=str(bt_meta.get("artist", "")),
+                meta_mask=int(bt_meta.get("mask", 0)),
+            ),
         )
 
     def is_success(self) -> bool:
@@ -144,14 +153,19 @@ class Response:
         return self.response_type == ResponseType.EVENT
 
     def get_error_message(self) -> str | None:
-
         if not self.is_error():
             return None
 
-        return self.data.get("msg", "Unknown error")
+        code = self.data.get("code")
+        msg = self.data.get("msg", "Unknown error")
+        detail = self.data.get("detail")
+
+        text = f"[{code}] {msg}" if code is not None else str(msg)
+        if detail:
+            text = f"{text} ({detail})"
+        return text
 
     def get_event_name(self) -> str | None:
-
         if not self.is_event():
             return None
 

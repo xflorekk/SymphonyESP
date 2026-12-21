@@ -4,7 +4,8 @@
 #ifndef CTRL_SRV_H
 #define CTRL_SRV_H
 
-#include "app_sys.h"
+#include "app_cmd.h"
+#include "app_evt.h"
 #include "ctrl_srv_config.h"
 #include <stdbool.h>
 #include <stddef.h>

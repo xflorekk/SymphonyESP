@@ -31,13 +31,11 @@ typedef enum {
   CTRL_UART_ERR_FAIL = -5,
 } ctrl_uart_err_t;
 
-/* W ctrl_uart.h: */
-typedef void (*ctrl_uart_on_cmd_cb_t)(void *user_ctx, const app_cmd_t *cmd);
+/* WROOM is a UART slave: emits events only, never sends commands to S3. */
 typedef void (*ctrl_uart_on_evt_cb_t)(void *user_ctx, const app_evt_t *evt);
 
 typedef struct {
   uart_t uart;
-  ctrl_uart_on_cmd_cb_t on_cmd; /* może być NULL */
   ctrl_uart_on_evt_cb_t on_evt; /* na S3: app_ctrl_uart_on_evt_cb */
   void *user_ctx;
 } ctrl_uart_cfg_t;

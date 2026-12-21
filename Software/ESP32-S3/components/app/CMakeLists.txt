@@ -1,11 +1,14 @@
 idf_component_register(
-    SRCS        
-        "app.c" 
-        "app_proto.c"
-    INCLUDE_DIRS 
+    SRCS
+        "src/app.c"
+        "src/app_json.c"
+        "src/app_proto_net.c"
+        "src/app_proto_bt.c"
+    INCLUDE_DIRS
         "include"
-    REQUIRES     
+    REQUIRES
         wifi
-        ctrl
         pipe
+    PRIV_REQUIRES
+        ctrl
 )
