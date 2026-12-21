@@ -145,7 +145,7 @@
 #endif
 
 #ifndef PIPE_API_CMD_TIMEOUT_MS
-#define PIPE_API_CMD_TIMEOUT_MS 8000U
+#define PIPE_API_CMD_TIMEOUT_MS 15000U
 #endif
 
 #endif /* PIPE_CONFIG_H */

@@ -311,6 +311,15 @@ static asrc_radio_codec_t parse_content_type(const char *ct) {
   return ASRC_RADIO_CODEC_UNKNOWN;
 }
 
+static bool is_non_audio_content_type(const char *ct) {
+  return ci_cmp_prefix(ct, "text/") == 0 ||
+         ci_cmp_prefix(ct, "image/") == 0 ||
+         ci_cmp_prefix(ct, "video/") == 0 ||
+         ci_contains(ct, "application/json") ||
+         ci_contains(ct, "application/xml") ||
+         ci_contains(ct, "application/xhtml");
+}
+
 /* ====================================================================
  * 2. Operacje gniazdowe (non-blocking connect, send, recv z timeout/abort)
  * ==================================================================== */
@@ -472,8 +481,9 @@ static bool connect_tls_with_timeout(struct asrc_radio_ctx *s) {
       .non_block = true,
   };
 
+  int64_t t0_us = esp_timer_get_time();
   int64_t deadline_us =
-      esp_timer_get_time() + ((int64_t)s->cfg.connect_timeout_ms * 1000LL);
+      t0_us + ((int64_t)s->cfg.connect_timeout_ms * 1000LL);
 
   while (true) {
     if (atomic_load(&s->abort_req)) {
@@ -483,7 +493,9 @@ static bool connect_tls_with_timeout(struct asrc_radio_ctx *s) {
     if (esp_timer_get_time() >= deadline_us) {
       esp_tls_conn_destroy(tls);
       s->diag.timeout_cnt++;
-      ASRC_LOGE("TLS connect timeout to %s:%u", s->host, (unsigned)s->port);
+      ASRC_LOGE("TLS connect timeout to %s:%u after %ld ms", s->host,
+                (unsigned)s->port,
+                (long)((esp_timer_get_time() - t0_us) / 1000LL));
       return false;
     }
 
@@ -495,6 +507,8 @@ static bool connect_tls_with_timeout(struct asrc_radio_ctx *s) {
         int rcvbuf = (int)ASRC_RADIO_SO_RCVBUF_BYTES;
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
       }
+      ASRC_LOGI("TLS connected to %s:%u in %ld ms", s->host, (unsigned)s->port,
+                (long)((esp_timer_get_time() - t0_us) / 1000LL));
       s->tls = tls;
       s->diag.is_connected = true;
       return true;
@@ -1015,7 +1029,9 @@ static bool radio_open_impl(void *ctx) {
     /* Nagłówki */
     memset(&s->info, 0, sizeof(s->info));
     char location[ASRC_RADIO_MAX_URL_LEN];
+    char content_type[64];
     location[0] = '\0';
+    content_type[0] = '\0';
 
     while (true) {
       if (!sock_read_line(s, s->line_buf, sizeof(s->line_buf), &eos)) {
@@ -1040,6 +1056,7 @@ static bool radio_open_impl(void *ctx) {
       char *val = trim_ws(colon + 1);
 
       if (ci_cmp_prefix(name, "content-type") == 0 && name[12] == '\0') {
+        copy_str_bounded(content_type, sizeof(content_type), val);
         s->info.codec = parse_content_type(val);
       } else if (ci_cmp_prefix(name, "location") == 0 && name[8] == '\0') {
         copy_str_bounded(location, sizeof(location), val);
@@ -1080,6 +1097,14 @@ static bool radio_open_impl(void *ctx) {
 
     if (status_code < 200 || status_code >= 300) {
       ASRC_LOGE("Radio HTTP error status=%d", status_code);
+      close_socket_fd(s);
+      s->diag.proto_err_cnt++;
+      return false;
+    }
+
+    if (content_type[0] != '\0' && is_non_audio_content_type(content_type)) {
+      ASRC_LOGE("Non-audio Content-Type: '%s' (expected audio stream URL)",
+                content_type);
       close_socket_fd(s);
       s->diag.proto_err_cnt++;
       return false;
