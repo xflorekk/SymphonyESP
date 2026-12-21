@@ -1,7 +1,7 @@
 /**
  * @file main.c
- * @brief Punkt wejścia aplikacji — inicjalizacja i spięcie wszystkich
- *        podsystemów (APP, WIFI, CTRL_SRV, PIPE, ASRC, ADEC, AI2S, ABUF).
+ * @brief ESP32-S3 composition root — clean per-subsystem init helpers with
+ *        static module handles and internal-SRAM static storage.
  */
 
 #include "abuf.h"
@@ -23,44 +23,59 @@
 static const char *TAG = "main";
 
 /* ====================================================================
- * 1. Konfiguracja sprzętowa I2S TX (dostosuj piny do swojej płytki ESP32-S3)
+ * 1. Board / subsystem constants
  * ==================================================================== */
+
 #define I2S_TX_PORT I2S_NUM_0
 #define I2S_TX_MCLK_PIN 7
 #define I2S_TX_BCLK_PIN 4
 #define I2S_TX_WS_PIN 6
 #define I2S_TX_DOUT_PIN 5
 
-/* ====================================================================
- * 2. Uchwyty podsystemów
- * ==================================================================== */
-static app_t app = NULL;
-static wifi_t wifi = NULL;
-static ctrl_srv_t ctrl_srv = NULL;
+#define UART_BT_PORT UART_NUM_1
+#define UART_BT_BAUD 115200
+#define UART_BT_RX_PIN 16
+#define UART_BT_TX_PIN 17
+#define UART_BT_BUF_SIZE 2048
 
-static abuf_t buf_cmp = NULL;
-static abuf_t buf_pcm = NULL;
-static adec_t dec = NULL;
-static ai2s_t i2s_tx = NULL;
-static asrc_tcp_t src_tcp = NULL;
-static pipe_t audio_pipe = NULL;
-static uart_t uart = NULL;
-static ctrl_uart_t ctrl_uart = NULL;
+#define PIPE_PREBUFFER_BYTES 8192U
+
+#define WIFI_SSID "fiberway.pl_6c"
+#define WIFI_PASS "28567911"
+#define WIFI_MAX_RETRY 10
 
 /* ====================================================================
- * 3. Statyczne obszary pamięci (.bss w wewnętrznym SRAM)
- *    Uwaga: pipe_storage MUSI pozostać w wewnętrznym SRAM (stosy tasków
- * FreeRTOS)
+ * 2. Module-local handles & static storage (.bss in internal SRAM)
+ *    Note: app_storage and pipe_storage MUST reside in internal SRAM
+ *    because they hold FreeRTOS task stacks.
  * ==================================================================== */
-static app_handle_storage_t app_storage;
-static wifi_handle_storage_t wifi_storage;
-static ctrl_srv_handle_storage_t ctrl_srv_storage;
-static asrc_tcp_handle_storage_t src_tcp_storage;
-static pipe_handle_storage_t pipe_storage;
-static ctrl_uart_storage_handle_t cuart_storage;
-static uart_storage_handle_t uart_storage;
 
-void app_main(void) {
+static app_t s_app = NULL;
+static wifi_t s_wifi = NULL;
+static ctrl_srv_t s_ctrl_srv = NULL;
+static uart_t s_uart = NULL;
+static ctrl_uart_t s_ctrl_uart = NULL;
+
+static abuf_t s_buf_cmp = NULL;
+static abuf_t s_buf_pcm = NULL;
+static adec_t s_dec = NULL;
+static ai2s_t s_i2s_tx = NULL;
+static asrc_tcp_t s_src_tcp = NULL;
+static pipe_t s_pipe = NULL;
+
+static app_storage_handle_t s_app_storage;
+static wifi_handle_storage_t s_wifi_storage;
+static ctrl_srv_handle_storage_t s_ctrl_srv_storage;
+static asrc_tcp_handle_storage_t s_src_tcp_storage;
+static pipe_handle_storage_t s_pipe_storage;
+static uart_storage_handle_t s_uart_storage;
+static ctrl_uart_storage_handle_t s_cuart_storage;
+
+/* ====================================================================
+ * 3. Per-subsystem init helpers
+ * ==================================================================== */
+
+static int init_nvs(void) {
   esp_err_t ret = nvs_flash_init();
   if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
       ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -68,52 +83,57 @@ void app_main(void) {
     ret = nvs_flash_init();
   }
   ESP_ERROR_CHECK(ret);
+  return 0;
+}
 
-  /* 1. Mediator APP (tworzony jako pierwszy, aby przekazać jego uchwyt
-   *    jako user_ctx do callbacków WIFI, CTRL_SRV oraz PIPE) */
-  app_cfg_t app_cfg = {0};
-  if (app_init(&app_storage, &app_cfg, &app) != APP_OK) {
-    ESP_LOGE(TAG, "app_init failed");
-    return;
+static int init_app(void) {
+  app_cfg_t cfg = {0};
+  app_err_t err = app_init(&s_app_storage, &cfg, &s_app);
+  if (err != APP_OK) {
+    ESP_LOGE(TAG, "app_init failed: %s", app_err_to_str(err));
+    return -1;
   }
-  /* 2. Bufory kołowe SPSC (tablice danych w PSRAM, struktury kontrolne w SRAM)
-   */
-  abuf_cfg_t cmp_buf_cfg = {
+  return 0;
+}
+
+static int init_audio_buffers(void) {
+  abuf_cfg_t cmp_cfg = {
       .mem = ABUF_MEM_PSRAM,
       .capacity_bytes = PIPE_DEFAULT_CMP_BUF_BYTES,
       .frame_size = 1U,
   };
-  if (abuf_create(&cmp_buf_cfg, &buf_cmp) != ABUF_OK) {
+  if (abuf_create(&cmp_cfg, &s_buf_cmp) != ABUF_OK) {
     ESP_LOGE(TAG, "abuf_create(buf_cmp) failed");
-    return;
+    return -1;
   }
 
-  abuf_cfg_t pcm_buf_cfg = {
+  abuf_cfg_t pcm_cfg = {
       .mem = ABUF_MEM_PSRAM,
       .capacity_bytes = PIPE_DEFAULT_PCM_BUF_BYTES,
-      .frame_size = 4U, /* Domyślnie 16-bit stereo; reinicjalizowane przy
-                           starcie utworu */
+      .frame_size = 4U, /* Default 16-bit stereo; reinitialized per track */
   };
-  if (abuf_create(&pcm_buf_cfg, &buf_pcm) != ABUF_OK) {
+  if (abuf_create(&pcm_cfg, &s_buf_pcm) != ABUF_OK) {
     ESP_LOGE(TAG, "abuf_create(buf_pcm) failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  /* 3. Globalna rejestracja kodeków Espressif + utworzenie instancji dekodera
-   */
+static int init_decoder(void) {
   adec_init();
 
-  adec_cfg_t dec_cfg = {
-      .codec =
-          ADEC_CODEC_MP3, /* Domyślny kodek; zmieniany przez adec_reinit() */
+  adec_cfg_t cfg = {
+      .codec = ADEC_CODEC_MP3, /* Reinitialized per track via adec_reinit() */
   };
-  if (adec_create(&dec_cfg, &dec) != ADEC_OK) {
+  if (adec_create(&cfg, &s_dec) != ADEC_OK) {
     ESP_LOGE(TAG, "adec_create failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  /* 4. Wyjście sprzętowe I2S TX */
-  ai2s_cfg_t i2s_tx_cfg = {
+static int init_i2s_tx(void) {
+  ai2s_cfg_t cfg = {
       .port = I2S_TX_PORT,
       .role = I2S_ROLE_MASTER,
       .is_tx = true,
@@ -139,110 +159,139 @@ void app_main(void) {
               .auto_clear = true,
           },
   };
-  if (ai2s_create(&i2s_tx_cfg, &i2s_tx) != AI2S_OK) {
+  if (ai2s_create(&cfg, &s_i2s_tx) != AI2S_OK) {
     ESP_LOGE(TAG, "ai2s_create(i2s_tx) failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  /* 5. Źródło strumienia TCP (PULL GCHK/DCHK, bufor RX w PSRAM) */
-  asrc_tcp_cfg_t src_tcp_cfg = {
+static int init_asrc_tcp(void) {
+  asrc_tcp_cfg_t cfg = {
       .chunk_bytes = 8192U,
       .connect_timeout_ms = 3000U,
       .chunk_timeout_ms = 4000U,
       .poll_step_ms = ASRC_TCP_DEFAULT_POLL_MS,
   };
-  if (asrc_tcp_init(&src_tcp_storage, &src_tcp_cfg, &src_tcp) != ASRC_TCP_OK) {
+  if (asrc_tcp_init(&s_src_tcp_storage, &cfg, &s_src_tcp) != ASRC_TCP_OK) {
     ESP_LOGE(TAG, "asrc_tcp_init failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  /* 6. Potok audio PIPE (wstrzyknięcie uchwytów driverów i buforów) */
-  pipe_cfg_t pipe_cfg = {
-      .i2s_tx = i2s_tx,
-      .dec = dec,
-      .buf_cmp = buf_cmp,
-      .buf_pcm = buf_pcm,
-      .src_tcp = src_tcp,
-      .i2s_rx = NULL,
+static int init_pipe(void) {
+  pipe_cfg_t cfg = {
+      .i2s_tx = s_i2s_tx,
+      .dec = s_dec,
+      .buf_cmp = s_buf_cmp,
+      .buf_pcm = s_buf_pcm,
+      .src_tcp = s_src_tcp,
+      .i2s_rx = NULL, /* I2S DIN not implemented in pipe yet */
       .cmp_buf_bytes = PIPE_DEFAULT_CMP_BUF_BYTES,
       .pcm_buf_bytes = PIPE_DEFAULT_PCM_BUF_BYTES,
-      .prebuffer_bytes = 8192U,
+      .prebuffer_bytes = PIPE_PREBUFFER_BYTES,
       .on_evt = app_pipe_on_evt_cb,
-      .user_ctx = app,
+      .user_ctx = s_app,
   };
-  if (pipe_init(&pipe_storage, &pipe_cfg, &audio_pipe) != PIPE_OK) {
+  if (pipe_init(&s_pipe_storage, &cfg, &s_pipe) != PIPE_OK) {
     ESP_LOGE(TAG, "pipe_init failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  /* 7. Moduł Wi-Fi oraz serwer sterujący CTRL_SRV */
-  wifi_cfg_t wifi_cfg = {
-      .ssid = "fiberway.pl_6c",
-      .password = "28567911",
+static int init_wifi(void) {
+  wifi_cfg_t cfg = {
+      .ssid = WIFI_SSID,
+      .password = WIFI_PASS,
       .on_event = app_wifi_on_evt_cb,
-      .user_ctx = app,
+      .user_ctx = s_app,
       .auto_reconnect = true,
-      .max_retry = 10,
+      .max_retry = WIFI_MAX_RETRY,
       .mode = WIFI_MODE_STA,
       .ps = WIFI_PS_NONE,
   };
-  if (wifi_init(&wifi_storage, &wifi_cfg, &wifi) != WIFI_OK) {
+  if (wifi_init(&s_wifi_storage, &cfg, &s_wifi) != WIFI_OK) {
     ESP_LOGE(TAG, "wifi_init failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  ctrl_srv_cfg_t ctrl_srv_cfg = {
-      .port = 0,
-      .user_ctx = app,
+static int init_ctrl_srv(void) {
+  ctrl_srv_cfg_t cfg = {
+      .port = 0, /* CTRL_SRV_DEFAULT_PORT */
+      .user_ctx = s_app,
       .on_cmd = app_ctrl_srv_on_cmd_cb,
       .on_evt = app_ctrl_srv_on_evt_cb,
   };
-  if (ctrl_srv_init(&ctrl_srv_storage, &ctrl_srv_cfg, &ctrl_srv) !=
-      CTRL_SRV_OK) {
+  if (ctrl_srv_init(&s_ctrl_srv_storage, &cfg, &s_ctrl_srv) != CTRL_SRV_OK) {
     ESP_LOGE(TAG, "ctrl_srv_init failed");
-    return;
+    return -1;
   }
+  return 0;
+}
 
-  uart_cfg_t uart_cfg = {
-      .port = UART_NUM_1,
-      .baud_rate = 115200,
+static int init_uart(void) {
+  uart_cfg_t cfg = {
+      .port = UART_BT_PORT,
+      .baud_rate = UART_BT_BAUD,
       .cts_gpio = -1,
       .rts_gpio = -1,
-      .rx_gpio = 16,
-      .tx_gpio = 17,
+      .rx_gpio = UART_BT_RX_PIN,
+      .tx_gpio = UART_BT_TX_PIN,
       .data_bits = UART_DATA_8_BITS,
       .stop_bits = UART_STOP_BITS_1,
       .parity = UART_PARITY_DISABLE,
-      .tx_buf_size = 2048,
-      .rx_buf_size = 2048,
+      .tx_buf_size = UART_BT_BUF_SIZE,
+      .rx_buf_size = UART_BT_BUF_SIZE,
       .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
   };
-  uart_err_t uarterr = uart_init(&uart_storage, &uart_cfg, &uart);
-  if (uarterr != UART_OK) {
-    APP_LOGE("uart_init failed, err=%d", uarterr);
-    return;
+  uart_err_t err = uart_init(&s_uart_storage, &cfg, &s_uart);
+  if (err != UART_OK) {
+    ESP_LOGE(TAG, "uart_init failed: %d", (int)err);
+    return -1;
   }
+  return 0;
+}
 
-  /* 8. Podpięcie wszystkich uchwytów do APP i start systemu */
-  app_set_handles(app, wifi, ctrl_srv, audio_pipe);
-
-  ctrl_uart_cfg_t ctrl_uart_cfg = {
-      .uart = uart,
-      .on_cmd = app_ctrl_uart_on_cmd_cb,
+static int init_ctrl_uart(void) {
+  ctrl_uart_cfg_t cfg = {
+      .uart = s_uart,
       .on_evt = app_ctrl_uart_on_evt_cb,
-      .user_ctx = app,
+      .user_ctx = s_app,
   };
-  ctrl_uart_err_t cuarterr =
-      ctrl_uart_init(&cuart_storage, &ctrl_uart_cfg, &ctrl_uart);
-  if (cuarterr != CTRL_UART_OK) {
-    APP_LOGE("ctrl_uart_init failed, err=%d", cuarterr);
+  ctrl_uart_err_t err =
+      ctrl_uart_init(&s_cuart_storage, &cfg, &s_ctrl_uart);
+  if (err != CTRL_UART_OK) {
+    ESP_LOGE(TAG, "ctrl_uart_init failed: %s", ctrl_uart_err_to_str(err));
+    return -1;
+  }
+  return 0;
+}
+
+/* ====================================================================
+ * 4. Entry point
+ * ==================================================================== */
+
+void app_main(void) {
+  if (init_nvs() != 0 || init_app() != 0 || init_audio_buffers() != 0 ||
+      init_decoder() != 0 || init_i2s_tx() != 0 || init_asrc_tcp() != 0 ||
+      init_pipe() != 0 || init_wifi() != 0 || init_ctrl_srv() != 0 ||
+      init_uart() != 0 || init_ctrl_uart() != 0) {
+    ESP_LOGE(TAG, "System initialization aborted");
     return;
   }
 
-  app_set_ctrl_uart(app, ctrl_uart);
+  if (app_set_handles(s_app, s_wifi, s_ctrl_srv, s_pipe) != APP_OK ||
+      app_set_ctrl_uart(s_app, s_ctrl_uart) != APP_OK) {
+    ESP_LOGE(TAG, "Failed to bind subsystem handles to APP");
+    return;
+  }
 
-  if (app_start_system(app) != APP_OK) {
-    ESP_LOGE(TAG, "couldn't start system...");
+  if (app_start_system(s_app) != APP_OK) {
+    ESP_LOGE(TAG, "app_start_system failed");
     return;
   }
 
