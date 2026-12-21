@@ -8,6 +8,7 @@
 #include "adec.h"
 #include "ai2s.h"
 #include "app.h"
+#include "asrc_radio.h"
 #include "asrc_tcp.h"
 #include "ctrl_srv.h"
 #include "ctrl_uart.h"
@@ -61,12 +62,14 @@ static abuf_t s_buf_pcm = NULL;
 static adec_t s_dec = NULL;
 static ai2s_t s_i2s_tx = NULL;
 static asrc_tcp_t s_src_tcp = NULL;
+static asrc_radio_t s_src_radio = NULL;
 static pipe_t s_pipe = NULL;
 
 static app_storage_handle_t s_app_storage;
 static wifi_handle_storage_t s_wifi_storage;
 static ctrl_srv_handle_storage_t s_ctrl_srv_storage;
 static asrc_tcp_handle_storage_t s_src_tcp_storage;
+static asrc_radio_handle_storage_t s_src_radio_storage;
 static pipe_handle_storage_t s_pipe_storage;
 static uart_storage_handle_t s_uart_storage;
 static ctrl_uart_storage_handle_t s_cuart_storage;
@@ -180,6 +183,21 @@ static int init_asrc_tcp(void) {
   return 0;
 }
 
+static int init_asrc_radio(void) {
+  asrc_radio_cfg_t cfg = {
+      .connect_timeout_ms = ASRC_RADIO_DEFAULT_CONN_TMO_MS,
+      .read_timeout_ms = ASRC_RADIO_DEFAULT_READ_TMO_MS,
+      .poll_step_ms = ASRC_RADIO_DEFAULT_POLL_MS,
+      .max_redirects = ASRC_RADIO_DEFAULT_MAX_REDIRECTS,
+  };
+  if (asrc_radio_init(&s_src_radio_storage, &cfg, &s_src_radio) !=
+      ASRC_RADIO_OK) {
+    ESP_LOGE(TAG, "asrc_radio_init failed");
+    return -1;
+  }
+  return 0;
+}
+
 static int init_pipe(void) {
   pipe_cfg_t cfg = {
       .i2s_tx = s_i2s_tx,
@@ -187,6 +205,7 @@ static int init_pipe(void) {
       .buf_cmp = s_buf_cmp,
       .buf_pcm = s_buf_pcm,
       .src_tcp = s_src_tcp,
+      .src_radio = s_src_radio,
       .i2s_rx = NULL, /* I2S DIN not implemented in pipe yet */
       .cmp_buf_bytes = PIPE_DEFAULT_CMP_BUF_BYTES,
       .pcm_buf_bytes = PIPE_DEFAULT_PCM_BUF_BYTES,
@@ -278,8 +297,8 @@ static int init_ctrl_uart(void) {
 void app_main(void) {
   if (init_nvs() != 0 || init_app() != 0 || init_audio_buffers() != 0 ||
       init_decoder() != 0 || init_i2s_tx() != 0 || init_asrc_tcp() != 0 ||
-      init_pipe() != 0 || init_wifi() != 0 || init_ctrl_srv() != 0 ||
-      init_uart() != 0 || init_ctrl_uart() != 0) {
+      init_asrc_radio() != 0 || init_pipe() != 0 || init_wifi() != 0 ||
+      init_ctrl_srv() != 0 || init_uart() != 0 || init_ctrl_uart() != 0) {
     ESP_LOGE(TAG, "System initialization aborted");
     return;
   }

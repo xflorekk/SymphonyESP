@@ -19,11 +19,15 @@
 extern "C" {
 #endif
 
-/* Deklaracja wyprzedzająca uchwytu źródła TCP (bez cyklu #include z asrc_tcp.h)
- */
+/* Deklaracje wyprzedzające uchwytów źródeł (bez cyklu #include z asrc_*.h) */
 typedef struct asrc_tcp_ctx *asrc_tcp_t;
+typedef struct asrc_radio_ctx *asrc_radio_t;
 
-#define PIPE_STORAGE_SIZE (48U * 1024U)
+#define PIPE_META_MAX_LEN 64U
+#define PIPE_META_TITLE_SET (1U << 0)
+#define PIPE_META_ARTIST_SET (1U << 1)
+
+#define PIPE_STORAGE_SIZE (56U * 1024U)
 
 typedef struct {
   uint8_t _opaque[PIPE_STORAGE_SIZE];
@@ -52,15 +56,23 @@ typedef enum {
 typedef enum {
   PIPE_EVT_STATE_CHANGED = 0,
   PIPE_EVT_FORMAT_CHANGED,
+  PIPE_EVT_META_CHANGED,
   PIPE_EVT_EOS,
   PIPE_EVT_ERROR,
 } pipe_evt_id_t;
+
+typedef struct {
+  char title[PIPE_META_MAX_LEN];
+  char artist[PIPE_META_MAX_LEN];
+  uint8_t mask; /* PIPE_META_TITLE_SET | PIPE_META_ARTIST_SET */
+} pipe_meta_t;
 
 typedef struct {
   pipe_evt_id_t id;
   pipe_state_t state;
   pipe_err_t err;
   adec_info_t info; /* Aktualne dla STATE_CHANGED / FORMAT_CHANGED */
+  pipe_meta_t meta; /* Aktualne dla META_CHANGED */
 } pipe_evt_t;
 
 typedef void (*pipe_on_evt_cb_t)(void *user_ctx, const pipe_evt_t *evt);
@@ -87,6 +99,7 @@ typedef struct {
   } args;
 
   adec_codec_t codec;
+  bool codec_auto; /* Dla NET_RADIO: true = autodetekcja z Content-Type */
   bool is_raw_pcm;
   ai2s_audio_cfg_t pcm_cfg; /* Wymagane wyłącznie gdy is_raw_pcm == true */
 } pipe_src_cfg_t;
@@ -100,7 +113,8 @@ typedef struct {
 
   /* Uchwyty dostępnych źródeł wejściowych */
   asrc_tcp_t src_tcp;
-  ai2s_t i2s_rx; /* Opcjonalnie NULL, dopóki nie używasz I2S DIN */
+  asrc_radio_t src_radio; /* Opcjonalnie NULL, dopóki nie używasz NET_RADIO */
+  ai2s_t i2s_rx;          /* Opcjonalnie NULL, dopóki nie używasz I2S DIN */
 
   /* Pojemności przekazanych buforów (potrzebne przy abuf_reinit i progu prebuf)
    */

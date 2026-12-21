@@ -1,10 +1,13 @@
 idf_component_register(
     SRCS
         "asrc_tcp.c"
+        "asrc_radio.c"
     INCLUDE_DIRS
         "include"
     PRIV_REQUIRES
         lwip
         esp_timer
         freertos
+        esp-tls
+        mbedtls
 )

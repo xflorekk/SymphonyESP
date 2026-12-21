@@ -4,6 +4,7 @@
  *        PIPE.
  */
 
+#include "asrc_radio.h"
 #include "asrc_tcp.h"
 #include "pipe.h"
 #include "pipe_priv.h"
@@ -31,6 +32,7 @@ typedef enum {
 
   PIPE_MSG_EVT_PREBUF_DONE,
   PIPE_MSG_EVT_FORMAT_CHANGED,
+  PIPE_MSG_EVT_META_CHANGED,
   PIPE_MSG_EVT_PLAYBACK_DONE,
   PIPE_MSG_EVT_SRC_ERROR,
   PIPE_MSG_EVT_DEC_ERROR,
@@ -41,6 +43,7 @@ typedef struct {
   uint32_t session_id;
   pipe_src_cfg_t src_cfg;
   adec_info_t info;
+  pipe_meta_t meta;
   pipe_err_t err;
   pipe_err_t *out_err;
 } pipe_msg_t;
@@ -94,13 +97,58 @@ static const pipe_src_ops_t s_i2s_rx_adapter_ops = {
     .close = i2s_rx_adapter_close,
 };
 
-/* ====================================================================
- * 3. Funkcje pomocnicze walidacji, emisji zdarzeń i zmiany stanów
- * ==================================================================== */
+static bool radio_adapter_open(void *ctx) {
+  const asrc_radio_ops_t *ops = asrc_radio_get_ops();
+  return (ops && ops->open) ? ops->open(ctx) : false;
+}
+
+static bool radio_adapter_read(void *ctx, void *dst, size_t max_len,
+                               size_t *out_got, bool *out_eos) {
+  const asrc_radio_ops_t *ops = asrc_radio_get_ops();
+  return (ops && ops->read) ? ops->read(ctx, dst, max_len, out_got, out_eos)
+                            : false;
+}
+
+static void radio_adapter_close(void *ctx) {
+  const asrc_radio_ops_t *ops = asrc_radio_get_ops();
+  if (ops && ops->close) {
+    ops->close(ctx);
+  }
+}
+
+static const pipe_src_ops_t s_radio_adapter_ops = {
+    .open = radio_adapter_open,
+    .read = radio_adapter_read,
+    .close = radio_adapter_close,
+};
 
 static inline bool is_valid_pipe(const struct pipe_s *p) {
   return (p != NULL && p->magic == PIPE_CTX_MAGIC);
 }
+
+static void radio_meta_cb(void *ctx, const asrc_radio_meta_t *meta) {
+  pipe_t p = (pipe_t)ctx;
+  if (!is_valid_pipe(p) || !meta || !p->msg_queue) {
+    return;
+  }
+
+  pipe_msg_t msg = {0};
+  msg.type = PIPE_MSG_EVT_META_CHANGED;
+  msg.session_id = atomic_load(&p->session_id);
+  msg.meta.mask = meta->mask;
+  memcpy(msg.meta.title, meta->title, sizeof(msg.meta.title));
+  msg.meta.title[sizeof(msg.meta.title) - 1U] = '\0';
+  memcpy(msg.meta.artist, meta->artist, sizeof(msg.meta.artist));
+  msg.meta.artist[sizeof(msg.meta.artist) - 1U] = '\0';
+
+  if (xQueueSend(p->msg_queue, &msg, 0) != pdTRUE) {
+    PIPE_LOGW("msg_queue full, dropped radio metadata event");
+  }
+}
+
+/* ====================================================================
+ * 3. Funkcje pomocnicze walidacji, emisji zdarzeń i zmiany stanów
+ * ==================================================================== */
 
 static void emit_app_event(pipe_t p, pipe_evt_id_t id, pipe_err_t err,
                            const adec_info_t *info) {
@@ -185,8 +233,12 @@ static bool validate_raw_pcm_cfg(const ai2s_audio_cfg_t *cfg) {
 static void cleanup_active_stream(pipe_t p) {
   atomic_fetch_add(&p->session_id, 1U);
   /* 1. Natychmiastowe przerwanie blokującego I/O przed parkowaniem etapów */
-  if (p->src_opened && p->cur_src.id == PIPE_SRC_TCP_STREAM && p->src_tcp) {
-    asrc_tcp_abort(p->src_tcp);
+  if (p->src_opened) {
+    if (p->cur_src.id == PIPE_SRC_TCP_STREAM && p->src_tcp) {
+      asrc_tcp_abort(p->src_tcp);
+    } else if (p->cur_src.id == PIPE_SRC_NET_RADIO && p->src_radio) {
+      asrc_radio_abort(p->src_radio);
+    }
   }
 
   bool all_parked = pipe_stages_stop_all(p, PIPE_STAGE_CTRL_TIMEOUT_MS);
@@ -266,9 +318,24 @@ static pipe_err_t bind_source_from_cfg(pipe_t p, const pipe_src_cfg_t *cfg,
     return PIPE_OK;
   }
 
-  case PIPE_SRC_NET_RADIO:
-    PIPE_LOGW("PIPE_SRC_NET_RADIO not implemented yet");
-    return PIPE_ERR_INVALID_ARG;
+  case PIPE_SRC_NET_RADIO: {
+    if (!p->src_radio || cfg->args.net_radio.url[0] == '\0' ||
+        cfg->is_raw_pcm) {
+      return PIPE_ERR_INVALID_ARG;
+    }
+
+    asrc_radio_err_t rerr =
+        asrc_radio_set_url(p->src_radio, cfg->args.net_radio.url);
+    if (rerr != ASRC_RADIO_OK) {
+      PIPE_LOGE("asrc_radio_set_url failed: %s", asrc_radio_err_to_str(rerr));
+      return PIPE_ERR_INVALID_ARG;
+    }
+
+    out_src->name = "net_radio";
+    out_src->ops = &s_radio_adapter_ops;
+    out_src->ctx = p->src_radio;
+    return PIPE_OK;
+  }
 
   default:
     return PIPE_ERR_INVALID_ARG;
@@ -316,6 +383,55 @@ static pipe_err_t handle_cmd_play(pipe_t p, const pipe_src_cfg_t *cfg) {
     p->cur_info.sample_rate = p->cur_src.pcm_cfg.rate;
     p->cur_info.channels = p->cur_src.pcm_cfg.mode;
     p->cur_info.bits = p->cur_src.pcm_cfg.bits;
+
+    atomic_fetch_add(&p->session_id, 1U);
+    if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
+      PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
+      memset(&p->cur_src, 0, sizeof(p->cur_src));
+      set_pipe_state(p, PIPE_STATE_IDLE);
+      return PIPE_ERR_FAIL;
+    }
+  } else if (p->cur_src.id == PIPE_SRC_NET_RADIO) {
+    /* Dla NET_RADIO najpierw otwieramy strumień, aby odczytać Content-Type
+     * i dobrać kodek przed adec_reinit(). */
+    atomic_fetch_add(&p->session_id, 1U);
+    if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
+      PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
+      memset(&p->cur_src, 0, sizeof(p->cur_src));
+      set_pipe_state(p, PIPE_STATE_IDLE);
+      return PIPE_ERR_FAIL;
+    }
+
+    asrc_radio_info_t rinfo = {0};
+    (void)asrc_radio_get_info(p->src_radio, &rinfo);
+
+    adec_codec_t resolved = p->cur_src.codec;
+    bool have_codec = !cfg->codec_auto;
+
+    if (rinfo.codec == ASRC_RADIO_CODEC_MP3) {
+      resolved = ADEC_CODEC_MP3;
+      have_codec = true;
+    } else if (rinfo.codec == ASRC_RADIO_CODEC_AAC) {
+      resolved = ADEC_CODEC_AAC;
+      have_codec = true;
+    }
+
+    if (!have_codec) {
+      PIPE_LOGW("Unknown radio Content-Type, defaulting decoder to MP3");
+      resolved = ADEC_CODEC_MP3;
+    }
+
+    adec_cfg_t dec_cfg = {.codec = resolved};
+    if (adec_reinit(p->dec, &dec_cfg) != ADEC_OK) {
+      PIPE_LOGE("adec_reinit failed for radio codec %d", (int)resolved);
+      if (p->cur_src.ops->close) {
+        p->cur_src.ops->close(p->cur_src.ctx);
+      }
+      memset(&p->cur_src, 0, sizeof(p->cur_src));
+      set_pipe_state(p, PIPE_STATE_IDLE);
+      return PIPE_ERR_FAIL;
+    }
+    p->cur_src.codec = resolved;
   } else {
     adec_cfg_t dec_cfg = {
         .codec = p->cur_src.codec,
@@ -326,14 +442,14 @@ static pipe_err_t handle_cmd_play(pipe_t p, const pipe_src_cfg_t *cfg) {
       set_pipe_state(p, PIPE_STATE_IDLE);
       return PIPE_ERR_FAIL;
     }
-  }
 
-  atomic_fetch_add(&p->session_id, 1U);
-  if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
-    PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
-    memset(&p->cur_src, 0, sizeof(p->cur_src));
-    set_pipe_state(p, PIPE_STATE_IDLE);
-    return PIPE_ERR_FAIL;
+    atomic_fetch_add(&p->session_id, 1U);
+    if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
+      PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
+      memset(&p->cur_src, 0, sizeof(p->cur_src));
+      set_pipe_state(p, PIPE_STATE_IDLE);
+      return PIPE_ERR_FAIL;
+    }
   }
 
   p->src_opened = true;
@@ -544,6 +660,19 @@ static void pipe_ctrl_task(void *arg) {
       }
       break;
 
+    case PIPE_MSG_EVT_META_CHANGED:
+      if (msg.session_id == atomic_load(&p->session_id) && p->on_evt) {
+        pipe_evt_t evt = {
+            .id = PIPE_EVT_META_CHANGED,
+            .state = atomic_load(&p->state),
+            .err = PIPE_OK,
+            .info = p->cur_info,
+            .meta = msg.meta,
+        };
+        p->on_evt(p->user_ctx, &evt);
+      }
+      break;
+
     case PIPE_MSG_EVT_PLAYBACK_DONE:
       if (msg.session_id == atomic_load(&p->session_id)) {
         handle_evt_playback_done(p);
@@ -653,7 +782,12 @@ pipe_err_t pipe_init(pipe_handle_storage_t *storage, const pipe_cfg_t *cfg,
   p->buf_cmp = cfg->buf_cmp;
   p->buf_pcm = cfg->buf_pcm;
   p->src_tcp = cfg->src_tcp;
+  p->src_radio = cfg->src_radio;
   p->i2s_rx = cfg->i2s_rx;
+
+  if (p->src_radio) {
+    (void)asrc_radio_set_meta_cb(p->src_radio, radio_meta_cb, p);
+  }
 
   p->cmp_buf_bytes = cmp_bytes;
   p->pcm_buf_bytes = pcm_bytes;

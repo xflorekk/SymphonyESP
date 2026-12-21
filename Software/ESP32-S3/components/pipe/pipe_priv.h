@@ -91,6 +91,7 @@ struct pipe_s {
 
   /* Pożyczone uchwyty źródeł wejściowych */
   asrc_tcp_t src_tcp;
+  asrc_radio_t src_radio;
   ai2s_t i2s_rx;
 
   /* Parametry buforowania i powiadomień */
