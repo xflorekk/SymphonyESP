@@ -340,6 +340,10 @@ static app_err_code_t send_bt_cmd(app_t app, app_bt_cmd_id_t id,
 
 /* ---- Source teardown helper (called on Phase 1 source transitions) ---- */
 
+static bool is_pipe_src(app_audio_src_t src) {
+  return (src == APP_SRC_SERVER || src == APP_SRC_NET_RADIO);
+}
+
 static void stop_current_source(app_t app) {
   switch (app->status.active_src) {
   case APP_SRC_SERVER: {
@@ -354,6 +358,18 @@ static void stop_current_source(app_t app) {
     app->status.server.configured = false;
     break;
   }
+  case APP_SRC_NET_RADIO: {
+    pipe_t p = atomic_load(&app->pipe);
+    if (p && app->status.play_state != APP_PLAY_IDLE) {
+      pipe_err_t perr = pipe_cmd_stop(p);
+      if (perr != PIPE_OK) {
+        APP_LOGW("pipe_cmd_stop during src switch failed: %s",
+                 pipe_err_to_str(perr));
+      }
+    }
+    app->status.radio.configured = false;
+    break;
+  }
   case APP_SRC_BT: {
     app_err_code_t err = send_bt_cmd(app, APP_BT_CMD_STOP, 0U, false);
     if (err != APP_ERR_OK) {
@@ -362,9 +378,6 @@ static void stop_current_source(app_t app) {
     }
     break;
   }
-  case APP_SRC_NET_RADIO:
-    app->status.radio.configured = false;
-    break;
   case APP_SRC_NONE:
   default:
     break;
@@ -436,8 +449,20 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     break;
 
   case APP_CMD_SET_SRC_NET_RADIO:
-    reply_err(app, cmd, APP_ERR_NOT_SUPPORTED,
-              "net_radio not implemented in pipe");
+    if (!atomic_load(&app->pipe)) {
+      reply_err(app, cmd, APP_ERR_UNAVAILABLE, "pipe not initialized");
+      break;
+    }
+    if (app->status.active_src == APP_SRC_NET_RADIO) {
+      reply_ok(app, cmd);
+      break;
+    }
+    stop_current_source(app);
+    app->status.active_src = APP_SRC_NET_RADIO;
+    app->status.radio.configured = false;
+    reply_ok(app, cmd);
+    emit_src_evt(app, APP_SRC_NET_RADIO);
+    APP_LOGI("Source -> NET_RADIO");
     break;
 
   case APP_CMD_SET_SRC_BT: {
@@ -513,14 +538,53 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
     break;
   }
 
-  case APP_CMD_SET_SRC_NET_RADIO_CFG:
+  case APP_CMD_SET_SRC_NET_RADIO_CFG: {
     if (app->status.active_src != APP_SRC_NET_RADIO) {
       reply_err(app, cmd, APP_ERR_INVALID_STATE, "active_src != net_radio");
-    } else {
-      reply_err(app, cmd, APP_ERR_NOT_SUPPORTED,
-                "net_radio not implemented in pipe");
+      break;
     }
+    pipe_t p = atomic_load(&app->pipe);
+    if (!p) {
+      reply_err(app, cmd, APP_ERR_UNAVAILABLE, "pipe not initialized");
+      break;
+    }
+
+    adec_codec_t dec_codec = ADEC_CODEC_MP3;
+    bool codec_auto = (cmd->args.net_radio_cfg.codec == APP_CODEC_NONE);
+    if (!codec_auto &&
+        !map_codec_to_adec(cmd->args.net_radio_cfg.codec, &dec_codec)) {
+      reply_err(app, cmd, APP_ERR_NOT_SUPPORTED, "unsupported radio codec");
+      break;
+    }
+
+    pipe_src_cfg_t src_cfg = {
+        .src_id = PIPE_SRC_NET_RADIO,
+        .codec = dec_codec,
+        .codec_auto = codec_auto,
+        .is_raw_pcm = false,
+    };
+    copy_str_bounded(src_cfg.args.net_radio.url,
+                     sizeof(src_cfg.args.net_radio.url),
+                     cmd->args.net_radio_cfg.url);
+
+    pipe_err_t perr = pipe_cmd_play(p, &src_cfg);
+    if (perr != PIPE_OK) {
+      app->diag.pipe_err_cnt++;
+      APP_LOGE("pipe_cmd_play(NET_RADIO) failed: %s", pipe_err_to_str(perr));
+      reply_err(app, cmd, APP_ERR_PIPE_FAIL, pipe_err_to_str(perr));
+      break;
+    }
+
+    app->status.radio.configured = true;
+    copy_str_bounded(app->status.radio.url, sizeof(app->status.radio.url),
+                     cmd->args.net_radio_cfg.url);
+    app->status.radio.codec = cmd->args.net_radio_cfg.codec;
+
+    reply_ok(app, cmd);
+    APP_LOGI("Radio cfg -> %s (codec=%s)", app->status.radio.url,
+             app_proto_codec_to_str(app->status.radio.codec));
     break;
+  }
 
   case APP_CMD_SET_SRC_BT_CFG:
     if (app->status.active_src != APP_SRC_BT) {
@@ -533,7 +597,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
 
   /* ---- Transport & audio control ---- */
   case APP_CMD_STOP:
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       pipe_t p = atomic_load(&app->pipe);
       if (!p) {
         reply_err(app, cmd, APP_ERR_UNAVAILABLE, "pipe not initialized");
@@ -546,7 +610,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         break;
       }
       reply_ok(app, cmd);
-      APP_LOGI("Server playback stopped");
+      APP_LOGI("Pipe playback stopped");
     } else if (app->status.active_src == APP_SRC_BT) {
       app_err_code_t berr = send_bt_cmd(app, APP_BT_CMD_AUDIO_STOP, 0U, false);
       if (berr != APP_ERR_OK) {
@@ -554,16 +618,13 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         break;
       }
       reply_ok(app, cmd);
-    } else if (app->status.active_src == APP_SRC_NET_RADIO) {
-      reply_err(app, cmd, APP_ERR_NOT_SUPPORTED,
-                "net_radio not implemented in pipe");
     } else {
       reply_err(app, cmd, APP_ERR_INVALID_STATE, "no active source");
     }
     break;
 
   case APP_CMD_PAUSE:
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       pipe_t p = atomic_load(&app->pipe);
       if (!p) {
         reply_err(app, cmd, APP_ERR_UNAVAILABLE, "pipe not initialized");
@@ -576,7 +637,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         break;
       }
       reply_ok(app, cmd);
-      APP_LOGI("Server playback paused");
+      APP_LOGI("Pipe playback paused");
     } else if (app->status.active_src == APP_SRC_BT) {
       app_err_code_t berr = send_bt_cmd(app, APP_BT_CMD_AUDIO_PAUSE, 0U, false);
       if (berr != APP_ERR_OK) {
@@ -584,16 +645,13 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         break;
       }
       reply_ok(app, cmd);
-    } else if (app->status.active_src == APP_SRC_NET_RADIO) {
-      reply_err(app, cmd, APP_ERR_NOT_SUPPORTED,
-                "net_radio not implemented in pipe");
     } else {
       reply_err(app, cmd, APP_ERR_INVALID_STATE, "no active source");
     }
     break;
 
   case APP_CMD_RESUME:
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       pipe_t p = atomic_load(&app->pipe);
       if (!p) {
         reply_err(app, cmd, APP_ERR_UNAVAILABLE, "pipe not initialized");
@@ -606,7 +664,7 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         break;
       }
       reply_ok(app, cmd);
-      APP_LOGI("Server playback resumed");
+      APP_LOGI("Pipe playback resumed");
     } else if (app->status.active_src == APP_SRC_BT) {
       app_err_code_t berr = send_bt_cmd(app, APP_BT_CMD_AUDIO_PLAY, 0U, false);
       if (berr != APP_ERR_OK) {
@@ -614,9 +672,6 @@ static void handle_cmd(app_t app, const app_cmd_t *cmd) {
         break;
       }
       reply_ok(app, cmd);
-    } else if (app->status.active_src == APP_SRC_NET_RADIO) {
-      reply_err(app, cmd, APP_ERR_NOT_SUPPORTED,
-                "net_radio not implemented in pipe");
     } else {
       reply_err(app, cmd, APP_ERR_INVALID_STATE, "no active source");
     }
@@ -687,27 +742,28 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
     if (srv) {
       (void)ctrl_srv_stop(srv);
     }
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       pipe_t p = atomic_load(&app->pipe);
       if (p && app->status.play_state != APP_PLAY_IDLE) {
         (void)pipe_cmd_stop(p);
       }
       app->status.play_state = APP_PLAY_IDLE;
       app->status.server.configured = false;
+      app->status.radio.configured = false;
     }
     break;
   }
 
   /* ---- Audio / PIPE ---- */
   case APP_EVT_AUDIO_STATE_CHANGED:
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       app->status.play_state = evt->args.audio_state;
     }
     broadcast_evt(app, evt);
     break;
 
   case APP_EVT_AUDIO_FORMAT_CHANGED:
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       app->status.active_fmt = evt->args.audio_fmt;
     }
     broadcast_evt(app, evt);
@@ -715,7 +771,7 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
 
   case APP_EVT_AUDIO_EOS:
     APP_LOGI("Audio EOS");
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       app->status.play_state = APP_PLAY_IDLE;
     }
     broadcast_evt(app, evt);
@@ -726,15 +782,21 @@ static void handle_evt(app_t app, const app_evt_t *evt) {
              (long)evt->args.audio_err.subcode);
     app->diag.err_cnt++;
     app->diag.pipe_err_cnt++;
-    if (app->status.active_src == APP_SRC_SERVER) {
+    if (is_pipe_src(app->status.active_src)) {
       app->status.play_state = APP_PLAY_ERROR;
+    }
+    broadcast_evt(app, evt);
+    break;
+
+  case APP_EVT_AUDIO_META_CHANGED:
+    if (is_pipe_src(app->status.active_src)) {
+      merge_meta(&app->status.active_meta, &evt->args.meta);
     }
     broadcast_evt(app, evt);
     break;
 
   case APP_EVT_AUDIO_SRC_CHANGED:
   case APP_EVT_AUDIO_VOLUME_CHANGED:
-  case APP_EVT_AUDIO_META_CHANGED:
     broadcast_evt(app, evt);
     break;
 
@@ -1105,6 +1167,14 @@ void app_pipe_on_evt_cb(void *ctx, const pipe_evt_t *evt) {
     app_evt.args.audio_fmt.sample_rate = evt->info.sample_rate;
     app_evt.args.audio_fmt.channels = evt->info.channels;
     app_evt.args.audio_fmt.bits = evt->info.bits;
+    break;
+  case PIPE_EVT_META_CHANGED:
+    app_evt.id = APP_EVT_AUDIO_META_CHANGED;
+    app_evt.args.meta.mask = evt->meta.mask;
+    copy_str_bounded(app_evt.args.meta.title, sizeof(app_evt.args.meta.title),
+                     evt->meta.title);
+    copy_str_bounded(app_evt.args.meta.artist, sizeof(app_evt.args.meta.artist),
+                     evt->meta.artist);
     break;
   case PIPE_EVT_EOS:
     app_evt.id = APP_EVT_AUDIO_EOS;

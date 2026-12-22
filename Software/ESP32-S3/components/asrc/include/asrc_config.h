@@ -85,4 +85,43 @@
 #define ASRC_TCP_DEFAULT_POLL_MS 50U
 #endif
 
+/* ====================================================================
+ * 5. Parametry domyślne źródła HTTP / ICY (radio internetowe)
+ * ==================================================================== */
+#ifndef ASRC_RADIO_MAX_URL_LEN
+#define ASRC_RADIO_MAX_URL_LEN 256U
+#endif
+
+#ifndef ASRC_RADIO_MAX_HOST_LEN
+#define ASRC_RADIO_MAX_HOST_LEN 128U
+#endif
+
+#ifndef ASRC_RADIO_MAX_PATH_LEN
+#define ASRC_RADIO_MAX_PATH_LEN 256U
+#endif
+
+#ifndef ASRC_RADIO_META_MAX_LEN
+#define ASRC_RADIO_META_MAX_LEN 64U
+#endif
+
+#ifndef ASRC_RADIO_DEFAULT_MAX_REDIRECTS
+#define ASRC_RADIO_DEFAULT_MAX_REDIRECTS 5U
+#endif
+
+#ifndef ASRC_RADIO_DEFAULT_CONN_TMO_MS
+#define ASRC_RADIO_DEFAULT_CONN_TMO_MS 10000U
+#endif
+
+#ifndef ASRC_RADIO_DEFAULT_READ_TMO_MS
+#define ASRC_RADIO_DEFAULT_READ_TMO_MS 10000U
+#endif
+
+#ifndef ASRC_RADIO_DEFAULT_POLL_MS
+#define ASRC_RADIO_DEFAULT_POLL_MS 50U
+#endif
+
+#ifndef ASRC_RADIO_SO_RCVBUF_BYTES
+#define ASRC_RADIO_SO_RCVBUF_BYTES (64U * 1024U)
+#endif
+
 #endif /* ASRC_CONFIG_H */

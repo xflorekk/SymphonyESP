@@ -79,7 +79,7 @@
 #define PIPE_IN_TASK_PRIO 4
 #endif
 #ifndef PIPE_IN_TASK_STACK
-#define PIPE_IN_TASK_STACK 8192U
+#define PIPE_IN_TASK_STACK 12288U /* Extra headroom for HTTPS TLS handshake */
 #endif
 
 #ifndef PIPE_DEC_TASK_CORE
