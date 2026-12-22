@@ -3,6 +3,7 @@
  * @brief Etap IN potoku audio (pobieranie danych ze źródła zero-copy do abuf).
  */
 
+#include "asrc_radio.h"
 #include "pipe_priv.h"
 
 /* ====================================================================
@@ -49,6 +50,85 @@ void pipe_in_task(void *arg) {
         prebuf_accum = 0;
       }
       continue;
+    }
+
+    /* 2.5 Asynchroniczne otwarcie źródła (nie blokuje app_task / ctrl_task) */
+    if (atomic_load(&p->src_open_req)) {
+      bool opened = (p->cur_src.ops && p->cur_src.ops->open)
+                        ? p->cur_src.ops->open(p->cur_src.ctx)
+                        : false;
+      atomic_store(&p->src_open_req, false);
+
+      EventBits_t post_bits = xEventGroupGetBits(p->stage_eg);
+      bool still_run = ((post_bits & PIPE_BIT_IN_RUN) != 0U &&
+                        (post_bits & PIPE_BIT_SHUTDOWN) == 0U);
+
+      if (!opened) {
+        xEventGroupClearBits(p->stage_eg, PIPE_BIT_IN_RUN);
+        xEventGroupSetBits(p->stage_eg, PIPE_BIT_IN_ACK_STOP);
+        if (still_run) {
+          PIPE_LOGE("Failed to open source '%s'",
+                    p->cur_src.name ? p->cur_src.name : "unnamed");
+          if (p->on_stage_evt) {
+            pipe_stage_evt_t evt = {
+                .type = PIPE_STAGE_EVT_SRC_ERROR,
+                .err = PIPE_ERR_FAIL,
+            };
+            p->on_stage_evt(p, &evt);
+          }
+        }
+        continue;
+      }
+
+      atomic_store(&p->src_is_open, true);
+
+      if (!still_run) {
+        xEventGroupSetBits(p->stage_eg, PIPE_BIT_IN_ACK_STOP);
+        continue;
+      }
+
+      /* Dla NET_RADIO po open() znamy Content-Type, więc teraz dobieramy
+       * kodek i reinicjalizujemy dekoder (pipe_dec jeszcze nie działa). */
+      if (p->cur_src.id == PIPE_SRC_NET_RADIO) {
+        asrc_radio_info_t rinfo = {0};
+        (void)asrc_radio_get_info(p->src_radio, &rinfo);
+
+        adec_codec_t resolved = p->cur_src.codec;
+        bool have_codec = !p->cur_src.codec_auto;
+
+        if (rinfo.codec == ASRC_RADIO_CODEC_MP3) {
+          resolved = ADEC_CODEC_MP3;
+          have_codec = true;
+        } else if (rinfo.codec == ASRC_RADIO_CODEC_AAC) {
+          resolved = ADEC_CODEC_AAC;
+          have_codec = true;
+        }
+
+        if (!have_codec) {
+          PIPE_LOGW("Unknown radio Content-Type, defaulting decoder to MP3");
+          resolved = ADEC_CODEC_MP3;
+        }
+
+        adec_cfg_t dec_cfg = {.codec = resolved};
+        if (adec_reinit(p->dec, &dec_cfg) != ADEC_OK) {
+          PIPE_LOGE("adec_reinit failed for radio codec %d", (int)resolved);
+          if (p->cur_src.ops && p->cur_src.ops->close) {
+            p->cur_src.ops->close(p->cur_src.ctx);
+          }
+          atomic_store(&p->src_is_open, false);
+          xEventGroupClearBits(p->stage_eg, PIPE_BIT_IN_RUN);
+          xEventGroupSetBits(p->stage_eg, PIPE_BIT_IN_ACK_STOP);
+          if (p->on_stage_evt) {
+            pipe_stage_evt_t evt = {
+                .type = PIPE_STAGE_EVT_SRC_ERROR,
+                .err = PIPE_ERR_FAIL,
+            };
+            p->on_stage_evt(p, &evt);
+          }
+          continue;
+        }
+        p->cur_src.codec = resolved;
+      }
     }
 
     /* Wybór bufora docelowego: strumień skompresowany -> buf_cmp,

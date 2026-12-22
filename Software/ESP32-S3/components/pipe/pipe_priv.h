@@ -52,6 +52,7 @@ typedef struct {
   const pipe_src_ops_t *ops;
   void *ctx;
   adec_codec_t codec;
+  bool codec_auto;
   bool is_raw_pcm;
   ai2s_audio_cfg_t pcm_cfg;
 } pipe_active_src_t;
@@ -105,9 +106,10 @@ struct pipe_s {
   uint8_t *seam_buf;
   uint8_t *fmt_pcm_buf;
 
-  /* Kontekst aktywnego strumienia (modyfikowany wyłącznie przez ctrl_task) */
+  /* Kontekst aktywnego strumienia */
   pipe_active_src_t cur_src;
-  bool src_opened;
+  _Atomic bool src_open_req; /*!< Żądanie asynchronicznego open() w pipe_in */
+  _Atomic bool src_is_open;  /*!< Źródło otwarte (wymaga close()) */
   adec_info_t cur_info;
 
   /* Flagi przepływu danych między etapami IN -> DEC -> OUT */

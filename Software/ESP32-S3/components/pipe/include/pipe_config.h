@@ -69,7 +69,7 @@
 #define PIPE_CTRL_TASK_PRIO 5
 #endif
 #ifndef PIPE_CTRL_TASK_STACK
-#define PIPE_CTRL_TASK_STACK 12288U /* Extra headroom for HTTPS TLS handshake */
+#define PIPE_CTRL_TASK_STACK 8192U
 #endif
 
 #ifndef PIPE_IN_TASK_CORE
@@ -79,7 +79,7 @@
 #define PIPE_IN_TASK_PRIO 4
 #endif
 #ifndef PIPE_IN_TASK_STACK
-#define PIPE_IN_TASK_STACK 8192U
+#define PIPE_IN_TASK_STACK 12288U /* Extra headroom for HTTPS TLS handshake */
 #endif
 
 #ifndef PIPE_DEC_TASK_CORE
@@ -145,7 +145,7 @@
 #endif
 
 #ifndef PIPE_API_CMD_TIMEOUT_MS
-#define PIPE_API_CMD_TIMEOUT_MS 15000U
+#define PIPE_API_CMD_TIMEOUT_MS 5000U
 #endif
 
 #endif /* PIPE_CONFIG_H */

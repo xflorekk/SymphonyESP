@@ -232,8 +232,10 @@ static bool validate_raw_pcm_cfg(const ai2s_audio_cfg_t *cfg) {
 
 static void cleanup_active_stream(pipe_t p) {
   atomic_fetch_add(&p->session_id, 1U);
-  /* 1. Natychmiastowe przerwanie blokującego I/O przed parkowaniem etapów */
-  if (p->src_opened) {
+  /* 1. Natychmiastowe przerwanie blokującego I/O (open lub read) */
+  bool active =
+      atomic_load(&p->src_open_req) || atomic_load(&p->src_is_open);
+  if (active) {
     if (p->cur_src.id == PIPE_SRC_TCP_STREAM && p->src_tcp) {
       asrc_tcp_abort(p->src_tcp);
     } else if (p->cur_src.id == PIPE_SRC_NET_RADIO && p->src_radio) {
@@ -248,12 +250,13 @@ static void cleanup_active_stream(pipe_t p) {
   }
 
   /* 2. Zamknięcie aktywnego źródła */
-  if (p->src_opened) {
+  if (atomic_load(&p->src_is_open)) {
     if (p->cur_src.ops && p->cur_src.ops->close) {
       p->cur_src.ops->close(p->cur_src.ctx);
     }
-    p->src_opened = false;
+    atomic_store(&p->src_is_open, false);
   }
+  atomic_store(&p->src_open_req, false);
 
   /* 3. Wyłączenie I2S TX oraz wyczyszczenie buforów */
   if (all_parked) {
@@ -279,6 +282,7 @@ static pipe_err_t bind_source_from_cfg(pipe_t p, const pipe_src_cfg_t *cfg,
   memset(out_src, 0, sizeof(*out_src));
   out_src->id = cfg->src_id;
   out_src->codec = cfg->codec;
+  out_src->codec_auto = cfg->codec_auto;
   out_src->is_raw_pcm = cfg->is_raw_pcm;
   out_src->pcm_cfg = cfg->pcm_cfg;
 
@@ -383,55 +387,9 @@ static pipe_err_t handle_cmd_play(pipe_t p, const pipe_src_cfg_t *cfg) {
     p->cur_info.sample_rate = p->cur_src.pcm_cfg.rate;
     p->cur_info.channels = p->cur_src.pcm_cfg.mode;
     p->cur_info.bits = p->cur_src.pcm_cfg.bits;
-
-    atomic_fetch_add(&p->session_id, 1U);
-    if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
-      PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
-      memset(&p->cur_src, 0, sizeof(p->cur_src));
-      set_pipe_state(p, PIPE_STATE_IDLE);
-      return PIPE_ERR_FAIL;
-    }
   } else if (p->cur_src.id == PIPE_SRC_NET_RADIO) {
-    /* Dla NET_RADIO najpierw otwieramy strumień, aby odczytać Content-Type
-     * i dobrać kodek przed adec_reinit(). */
-    atomic_fetch_add(&p->session_id, 1U);
-    if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
-      PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
-      memset(&p->cur_src, 0, sizeof(p->cur_src));
-      set_pipe_state(p, PIPE_STATE_IDLE);
-      return PIPE_ERR_FAIL;
-    }
-
-    asrc_radio_info_t rinfo = {0};
-    (void)asrc_radio_get_info(p->src_radio, &rinfo);
-
-    adec_codec_t resolved = p->cur_src.codec;
-    bool have_codec = !cfg->codec_auto;
-
-    if (rinfo.codec == ASRC_RADIO_CODEC_MP3) {
-      resolved = ADEC_CODEC_MP3;
-      have_codec = true;
-    } else if (rinfo.codec == ASRC_RADIO_CODEC_AAC) {
-      resolved = ADEC_CODEC_AAC;
-      have_codec = true;
-    }
-
-    if (!have_codec) {
-      PIPE_LOGW("Unknown radio Content-Type, defaulting decoder to MP3");
-      resolved = ADEC_CODEC_MP3;
-    }
-
-    adec_cfg_t dec_cfg = {.codec = resolved};
-    if (adec_reinit(p->dec, &dec_cfg) != ADEC_OK) {
-      PIPE_LOGE("adec_reinit failed for radio codec %d", (int)resolved);
-      if (p->cur_src.ops->close) {
-        p->cur_src.ops->close(p->cur_src.ctx);
-      }
-      memset(&p->cur_src, 0, sizeof(p->cur_src));
-      set_pipe_state(p, PIPE_STATE_IDLE);
-      return PIPE_ERR_FAIL;
-    }
-    p->cur_src.codec = resolved;
+    /* open() i adec_reinit() dla NET_RADIO wykonują się asynchronicznie
+     * w pipe_in_task, żeby nie blokować app_task / ctrl_task. */
   } else {
     adec_cfg_t dec_cfg = {
         .codec = p->cur_src.codec,
@@ -442,20 +400,14 @@ static pipe_err_t handle_cmd_play(pipe_t p, const pipe_src_cfg_t *cfg) {
       set_pipe_state(p, PIPE_STATE_IDLE);
       return PIPE_ERR_FAIL;
     }
-
-    atomic_fetch_add(&p->session_id, 1U);
-    if (p->cur_src.ops->open && !p->cur_src.ops->open(p->cur_src.ctx)) {
-      PIPE_LOGE("Failed to open source '%s'", p->cur_src.name);
-      memset(&p->cur_src, 0, sizeof(p->cur_src));
-      set_pipe_state(p, PIPE_STATE_IDLE);
-      return PIPE_ERR_FAIL;
-    }
   }
 
-  p->src_opened = true;
+  atomic_fetch_add(&p->session_id, 1U);
+  atomic_store(&p->src_is_open, false);
+  atomic_store(&p->src_open_req, true);
   p->tracks_played++;
 
-  PIPE_LOGI("Playing source '%s' (%s)", p->cur_src.name,
+  PIPE_LOGI("Opening source '%s' (%s) asynchronously", p->cur_src.name,
             p->cur_src.is_raw_pcm ? "raw PCM" : "compressed");
 
   set_pipe_state(p, PIPE_STATE_BUFFERING);
@@ -467,6 +419,9 @@ static pipe_err_t handle_cmd_play(pipe_t p, const pipe_src_cfg_t *cfg) {
 static pipe_err_t handle_cmd_pause(pipe_t p) {
   pipe_state_t st = atomic_load(&p->state);
   if (st != PIPE_STATE_RUNNING && st != PIPE_STATE_BUFFERING) {
+    return PIPE_ERR_STATE;
+  }
+  if (atomic_load(&p->src_open_req)) {
     return PIPE_ERR_STATE;
   }
 
@@ -801,6 +756,8 @@ pipe_err_t pipe_init(pipe_handle_storage_t *storage, const pipe_cfg_t *cfg,
   atomic_init(&p->decode_eos, false);
   atomic_init(&p->prebuf_ready, false);
   atomic_init(&p->fmt_change_pending, false);
+  atomic_init(&p->src_open_req, false);
+  atomic_init(&p->src_is_open, false);
   atomic_init(&p->pcm_underruns, 0);
   atomic_init(&p->session_id, 0U);
 
